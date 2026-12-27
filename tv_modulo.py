@@ -26,14 +26,14 @@ CONFIG = os.path.join(PASTA, "tv_config.json")
 lock = threading.Lock()
 
 
-VERSAO_TV = "2.0-duas-tvs (modulo tv)"
-# TVs sao descobertas na rede local (/tv/descobrir) e guardadas em
-# tv_config.json (local, nunca versionado). A primeira encontrada fica
-# como "sala", a segunda como "quarto"; renomeia as chaves nesse ficheiro
-# se quiseres outros nomes.
+VERSAO_TV = "2.1-volume-rapido (modulo tv)"
 TVS_CONHECIDAS = {
-    "sala": {"ip": "", "mac": "", "macs": [], "nome": "TV Sala", "modelo": ""},
-    "quarto": {"ip": "", "mac": "", "macs": [], "nome": "TV Quarto", "modelo": ""},
+    "sala": {"ip": "", "mac": "",
+             "macs": [""], "nome": "TV utilizador",
+             "modelo": "QE55Q65AAUXXC"},
+    "quarto": {"ip": "", "mac": "",
+              "macs": [""], "nome": "TV Quarto",
+              "modelo": "UE55AU7105KXXC"},
 }
 
 
@@ -47,7 +47,8 @@ def carregar_config():
         # migra formato antigo (uma TV) preservando token de emparelhamento
         tvs = {nome: dict(dados) for nome, dados in TVS_CONHECIDAS.items()}
         if cfg.get("ip"):
-            chave = "sala"
+            chave = "quarto" if "quarto" in (cfg.get("nome") or "").lower() \
+                else "sala"
             tvs[chave].update({k: cfg[k] for k in
                                ("ip", "mac", "macs", "nome", "modelo", "token")
                                if cfg.get(k)})
@@ -130,11 +131,8 @@ def descobrir():
                 mac = dev.get("ethernetMac") or dev.get("mac") or dev.get("wifiMac")
                 macs = [m for m in (dev.get("ethernetMac"), dev.get("mac"),
                                     dev.get("wifiMac")) if m]
-                # primeira TV nova -> sala, segunda -> quarto
-                cfg0 = carregar_config()
-                chave = next((k for k in ("sala", "quarto")
-                              if not cfg0["tvs"].get(k, {}).get("ip")
-                              or cfg0["tvs"][k].get("ip") == ip), "sala")
+                chave = "quarto" if "quarto" in (dev.get("name") or "").lower() \
+                    else "sala"
                 cfg = carregar_config()
                 cfg["tvs"][chave].update(
                     {"ip": ip, "mac": mac,
@@ -254,10 +252,19 @@ def ws_receber(sock, buffer, timeout=10):
     return mensagens, buffer
 
 
-def enviar_tecla(cfg, tecla, cfg_total=None):
+def enviar_teclas(cfg, teclas, cfg_total=None, intervalo=0.3):
+    """Envia varias teclas numa so ligacao websocket a TV.
+
+    Antes, cada tecla abria uma ligacao nova (handshake + espera), o que
+    tornava o volume absoluto (30x descer + Nx subir) muito lento.
+    Aqui o handshake/emparelhamento faz-se uma vez e as teclas seguem
+    com um intervalo curto entre elas.
+    """
     ip = cfg.get("ip")
     if not ip:
         return {"ok": False, "erro": "TV nao descoberta. Abre /descobrir com a TV ligada."}
+    teclas = list(teclas)
+    intervalo = max(0.05, min(float(intervalo), 0.5))
     sock, buffer = ws_ligar(ip, cfg.get("token"))
     try:
         # Primeira ligacao: a TV mostra "Permitir?" e devolve um token.
@@ -282,17 +289,50 @@ def enviar_tecla(cfg, tecla, cfg_total=None):
                 cfg["token"] = novo
                 if cfg_total is not None:
                     guardar_config(cfg_total)
-        comando = {"method": "ms.remote.control",
-                   "params": {"Cmd": "Click", "DataOfCmd": tecla,
-                              "Option": "false", "TypeOfRemote": "SendRemoteKey"}}
-        ws_enviar(sock, json.dumps(comando))
+        inicio = time.time()
+        for i, tecla in enumerate(teclas):
+            comando = {"method": "ms.remote.control",
+                       "params": {"Cmd": "Click", "DataOfCmd": tecla,
+                                  "Option": "false",
+                                  "TypeOfRemote": "SendRemoteKey"}}
+            ws_enviar(sock, json.dumps(comando))
+            if i < len(teclas) - 1:
+                time.sleep(intervalo)
         time.sleep(0.4)
-        return {"ok": True, "tecla": tecla}
+        return {"ok": True, "teclas": teclas, "enviadas": len(teclas),
+                "intervalo_ms": int(intervalo * 1000),
+                "duracao_segundos": round(time.time() - inicio, 2)}
     finally:
         try:
             sock.close()
         except Exception:
             pass
+
+
+def enviar_tecla(cfg, tecla, cfg_total=None):
+    resultado = enviar_teclas(cfg, [tecla], cfg_total)
+    if resultado.get("ok"):
+        return {"ok": True, "tecla": tecla}
+    return resultado
+
+
+def definir_volume(cfg, nivel, cfg_total=None, intervalo=0.3):
+    """Volume absoluto: desce 25 (ate zero) e sobe ate ao nivel pedido.
+
+    A TV nao reporta o nivel atual, por isso a referencia e o zero.
+    Tudo numa so ligacao websocket (ver enviar_teclas).
+    """
+    nivel = int(nivel)
+    if not 0 <= nivel <= 50:
+        return {"ok": False, "erro": "nivel fora do limite 0-50"}
+    teclas = ["KEY_VOLDOWN"] * 25 + ["KEY_VOLUP"] * nivel
+    resultado = enviar_teclas(cfg, teclas, cfg_total, intervalo=intervalo)
+    if resultado.get("ok"):
+        resultado = {"ok": True, "tv": cfg.get("_nome"), "nivel": nivel,
+                     "teclas_enviadas": resultado["enviadas"],
+                     "intervalo_ms": resultado["intervalo_ms"],
+                     "duracao_segundos": resultado["duracao_segundos"]}
+    return resultado
 
 
 def ligar_tv(cfg, cfg_total=None):

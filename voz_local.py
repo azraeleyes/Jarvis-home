@@ -11,6 +11,6 @@ texto = sys.argv[1] if len(sys.argv) > 1 else "Olá"
 pasta = os.path.join(os.path.expanduser("~"), "muse-voz")
 kokoro = Kokoro(os.path.join(pasta, "kokoro-v1.0.onnx"),
                 os.path.join(pasta, "voices-v1.0.bin"))
-amostras, taxa = kokoro.create(texto, voice="pf_dora", speed=1.05, lang="pt-br")
+amostras, taxa = kokoro.create(texto, voice="pm_alex", speed=1.05, lang="pt-br")
 sd.play(amostras, taxa)
 sd.wait()

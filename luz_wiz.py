@@ -127,7 +127,7 @@ def descobrir(timeout=3.0):
     finally:
         sock.close()
     if encontradas:
-        # preferir a lampada conhecida (MAC do config, se houver)
+        # preferir a lampada "wc" conhecida (MAC do config, se houver)
         mac_alvo = (_config_geral().get("mac") or "").replace(":", "").lower()
         escolhida = next((e for e in encontradas
                           if mac_alvo and (e.get("mac") or "").lower() == mac_alvo),

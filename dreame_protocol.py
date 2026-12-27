@@ -37,7 +37,7 @@ from OpenSSL.crypto import X509, X509Store, X509StoreContext
 from urllib.parse import urlparse, parse_qs, quote, urljoin, urlsplit
 import re
 
-# --- Adaptacoes locais (agente Dreame) ---
+# --- Adaptacoes locais (agente Dreame do utilizador) ---
 # Sem Home Assistant / python-miio: stubs minimos. So a via cloud Dreamehome e usada.
 class DeviceException(Exception):
     def __init__(self,*args,key=None,source=None,**kw):

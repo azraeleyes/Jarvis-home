@@ -12,11 +12,14 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
+# Nunca abrir janela de consola (DOS) a piscar nos subprocessos.
+SEM_JANELA = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 INICIO = time.time()
 VERSAO_PC = "2.7-ecra-rapido (modulo pc)"
 CAPACIDADES = ["abrir", "listar", "volume", "desligar_pc", "reiniciar_pc",
                "ecra", "clicar", "mover", "rolar", "tecla", "escrever",
-               "camara", "falar"]
+               "camara", "falar", "chamada_jarvis"]
 
 # Programas conhecidos: nome amigavel -> executavel/comando
 PROGRAMAS = {
@@ -39,6 +42,8 @@ PROGRAMAS = {
     "terminal": "wt.exe",
     "definicoes": "ms-settings:",
     "configuracoes": "ms-settings:",
+    "muse": "Muse.exe",
+    "jarvis": "Muse.exe",
 }
 
 PASTAS = {
@@ -64,6 +69,10 @@ CAMINHOS = {
     "code.cmd": [os.path.expandvars(
         r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe")],
     "discord.exe": [os.path.expandvars(r"%LOCALAPPDATA%\Discord\Update.exe")],
+    "Muse.exe": [os.path.expandvars(r"%LOCALAPPDATA%\Programs\Muse\Muse.exe"),
+                 os.path.expandvars(r"%LOCALAPPDATA%\Muse\Muse.exe"),
+                 r"C:\Program Files\Muse\Muse.exe",
+                 r"C:\Program Files (x86)\Muse\Muse.exe"],
 }
 
 # Jogos Steam: nome -> appid (abre via steam://run/<appid>)
@@ -83,6 +92,136 @@ JOGOS_STEAM = {
 }
 
 
+# --- Procura da app Muse (o "abre o Jarvis") -------------------------------
+# O instalador pode por a app em sitios variados (incl. Microsoft Store).
+# Ordem: cache -> caminhos habituais -> atalhos .lnk -> procura recursiva
+# limitada -> AppsFolder (MSIX). O caminho encontrado fica em cache local.
+_CACHE_MUSE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "muse_caminho.txt")
+
+
+def _resolver_lnk(caminho_lnk):
+    """Destino de um .lnk: win32com se existir, senao PowerShell fixo."""
+    try:
+        import win32com.client  # type: ignore
+        shell = win32com.client.Dispatch("WScript.Shell")
+        destino = shell.CreateShortcut(caminho_lnk).TargetPath
+        return destino or None
+    except Exception:
+        pass
+    try:
+        # Script fixo; o caminho vai por variavel de ambiente, sem injecao.
+        env = dict(os.environ, JARVIS_LNK=caminho_lnk)
+        saida = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             "(New-Object -ComObject WScript.Shell).CreateShortcut("
+             "$env:JARVIS_LNK).TargetPath"],
+            capture_output=True, text=True, timeout=15, env=env,
+            creationflags=SEM_JANELA)
+        destino = (saida.stdout or "").strip()
+        return destino or None
+    except Exception:
+        return None
+
+
+def _pastas_atalhos():
+    return [
+        os.path.join(os.path.expanduser("~"), "Desktop"),
+        os.path.join(os.path.expanduser("~"), "OneDrive", "Desktop"),
+        os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs"),
+        os.path.expandvars(r"%ProgramData%\Microsoft\Windows\Start Menu\Programs"),
+        os.path.expandvars(
+            r"%APPDATA%\Microsoft\Internet Explorer\Quick Launch"
+            r"\User Pinned\TaskBar"),
+        os.path.expandvars(r"%PUBLIC%\Desktop"),
+    ]
+
+
+def _procurar_muse():
+    """Devolve (comando_para_abrir, via, onde_procurou)."""
+    onde = []
+    # 1) cache
+    try:
+        with open(_CACHE_MUSE, encoding="utf-8") as f:
+            guardado = f.read().strip()
+        if guardado and (os.path.exists(guardado)
+                         or guardado.startswith("shell:")):
+            return guardado, "cache", onde
+    except OSError:
+        pass
+    # 2) caminhos habituais
+    onde.append("caminhos habituais")
+    for caminho in CAMINHOS.get("Muse.exe", []):
+        if os.path.exists(caminho):
+            return caminho, "caminho habitual", onde
+    # 3) atalhos .lnk com "muse" no nome
+    onde.append("atalhos (Desktop/Menu Iniciar/barra de tarefas)")
+    for base in _pastas_atalhos():
+        if not os.path.isdir(base):
+            continue
+        for raiz, _dirs, ficheiros in os.walk(base):
+            for nome in ficheiros:
+                if nome.lower().endswith(".lnk") and "muse" in nome.lower():
+                    lnk = os.path.join(raiz, nome)
+                    destino = _resolver_lnk(lnk)
+                    if destino and os.path.exists(destino):
+                        return destino, f"atalho {nome}", onde
+                    # Mesmo sem resolver, abrir o .lnk funciona.
+                    return lnk, f"atalho {nome}", onde
+    # 4) procura recursiva limitada de Muse.exe
+    onde.append("procura em AppData/Program Files (profundidade 4)")
+    bases = [os.path.expandvars(r"%LOCALAPPDATA%"),
+             os.path.expandvars(r"%APPDATA%"),
+             r"C:\Program Files", r"C:\Program Files (x86)"]
+    for base in bases:
+        if not os.path.isdir(base):
+            continue
+        for raiz, dirs, ficheiros in os.walk(base):
+            profundidade = raiz[len(base):].count(os.sep)
+            if profundidade >= 4:
+                dirs[:] = []
+            # Evitar pastas enormes/irrelevantes
+            dirs[:] = [d for d in dirs if d.lower() not in
+                       ("temp", "cache", "caches", "node_modules")]
+            for nome in ficheiros:
+                if nome.lower() == "muse.exe":
+                    return os.path.join(raiz, nome), "procura recursiva", onde
+    # 5) Microsoft Store / MSIX via Get-StartApps
+    onde.append("Microsoft Store (Get-StartApps)")
+    try:
+        saida = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             "Get-StartApps | Where-Object { $_.Name -match 'Muse' -or "
+             "$_.AppID -match 'Muse' } | Select-Object -First 1 "
+             "-ExpandProperty AppID"],
+            capture_output=True, text=True, timeout=20,
+            creationflags=SEM_JANELA)
+        appid = (saida.stdout or "").strip()
+        if appid:
+            return f"shell:AppsFolder\\{appid}", "Microsoft Store", onde
+    except Exception:
+        pass
+    return None, None, onde
+
+
+def _abrir_muse(alvo):
+    comando, via, onde = _procurar_muse()
+    if not comando:
+        return {"ok": False,
+                "erro": "Nao encontrei a app Muse. Procurei em: "
+                        + "; ".join(onde) + "."}
+    try:
+        with open(_CACHE_MUSE, "w", encoding="utf-8") as f:
+            f.write(comando)
+    except OSError:
+        pass
+    if comando.startswith("shell:") or comando.lower().endswith(".lnk"):
+        os.startfile(comando)
+    else:
+        subprocess.Popen([comando], shell=False, creationflags=SEM_JANELA)
+    return {"ok": True, "abriu": alvo, "via": via, "caminho": comando}
+
+
 def abrir(alvo):
     alvo = alvo.strip()
     chave = alvo.lower()
@@ -94,14 +233,22 @@ def abrir(alvo):
         if destino.endswith(":"):
             os.startfile(destino)
             return {"ok": True, "abriu": alvo}
+        if destino == "Muse.exe":
+            return _abrir_muse(alvo)
         for caminho in CAMINHOS.get(destino, []):
             if os.path.exists(caminho):
                 args = [caminho]
                 if destino == "discord.exe":
                     args += ["--processStart", "Discord.exe"]
-                subprocess.Popen(args, shell=False)
+                subprocess.Popen(args, shell=False, creationflags=SEM_JANELA)
                 return {"ok": True, "abriu": alvo}
-        subprocess.Popen([destino], shell=False)
+        try:
+            subprocess.Popen([destino], shell=False,
+                             creationflags=SEM_JANELA)
+        except OSError:
+            return {"ok": False,
+                    "erro": f"Nao encontrei o executavel de '{alvo}' "
+                            f"({destino}) nos caminhos habituais nem no PATH."}
         return {"ok": True, "abriu": alvo}
     if chave in PASTAS:
         os.startfile(PASTAS[chave])
@@ -367,13 +514,14 @@ def _falar_sync(texto):
             script_local = os.path.join(
                 os.path.dirname(os.path.abspath(__file__)), "voz_local.py")
             resultado = subprocess.run(
-                ["py", "-3.11", script_local, texto],
-                shell=False, capture_output=True, text=True, timeout=180)
+                ["pyw", "-3.11", script_local, texto],
+                shell=False, capture_output=True, text=True, timeout=180,
+                creationflags=SEM_JANELA)
             if resultado.returncode != 0:
                 raise RuntimeError(
                     (resultado.stderr or resultado.stdout).strip()[-300:])
-            _voz_estado["ultimo_motor"] = "kokoro-onnx/pf_dora"
-            return {"ok": True, "falou": texto, "motor": "kokoro-onnx/pf_dora"}
+            _voz_estado["ultimo_motor"] = "kokoro-onnx/pm_alex"
+            return {"ok": True, "falou": texto, "motor": "kokoro-onnx/pm_alex"}
     except Exception as e:
         _voz_estado["erros"].append(f"kokoro-onnx: {e}")
         _voz_estado["erros"] = _voz_estado["erros"][-5:]
@@ -384,7 +532,7 @@ def _falar_sync(texto):
 
         async def gerar(caminho):
             comunicador = edge_tts.Communicate(
-                texto, "pt-PT-RaquelNeural", rate="+5%")
+                texto, "pt-PT-DuarteNeural", rate="+5%")
             await comunicador.save(caminho)
 
         import hashlib
@@ -407,9 +555,10 @@ def _falar_sync(texto):
         )
         ambiente = dict(os.environ, MUSE_AUDIO=ficheiro)
         subprocess.run(["powershell", "-NoProfile", "-Command", script],
-                       shell=False, env=ambiente, timeout=120)
-        _voz_estado["ultimo_motor"] = "edge-tts/Raquel"
-        return {"ok": True, "falou": texto, "motor": "edge-tts/Raquel"}
+                       shell=False, env=ambiente, timeout=120,
+                       creationflags=SEM_JANELA)
+        _voz_estado["ultimo_motor"] = "edge-tts/Duarte"
+        return {"ok": True, "falou": texto, "motor": "edge-tts/Duarte"}
     except Exception as e:
         _voz_estado["erros"].append(f"edge-tts: {e}")
         _voz_estado["erros"] = _voz_estado["erros"][-5:]
@@ -437,9 +586,125 @@ def _falar_sync(texto):
     )
     ambiente = dict(os.environ, MUSE_TEXTO=texto)
     subprocess.Popen(["powershell", "-NoProfile", "-Command", script],
-                     shell=False, env=ambiente)
+                     shell=False, env=ambiente, creationflags=SEM_JANELA)
     return {"ok": True, "falou": texto, "motor": "windows-sapi"}
 
+
+
+# --- Chamada de voz para o Jarvis (app Muse) ------------------------------
+# FRAGIL por natureza: a app nao tem API para iniciar chamada, por isso
+# abrimos/trazemos a janela a frente, maximizamos e clicamos no botao de
+# voz por coordenadas RELATIVAS ao ecra (fracao 0..1). Se a interface
+# mudar ou a janela nao estiver maximizada, o clique pode falhar — nesse
+# caso calibrar "chamada_x"/"chamada_y" no config.json do agente, seccao
+# "pc" (ou chaves soltas no topo). Valores iniciais estimados das capturas
+# do utilizador (app maximizada 2560x1440, botao junto a caixa de mensagem).
+_CHAMADA_PADRAO = {"chamada_x": 0.585, "chamada_y": 0.925,
+                   "chamada_espera": 2.5}
+_ultima_chamada = 0.0
+
+
+def _config_pc():
+    cfg = dict(_CHAMADA_PADRAO)
+    caminho = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "config.json")
+    try:
+        with open(caminho, encoding="utf-8") as f:
+            total = json.load(f)
+        for fonte in (total, total.get("pc") or {}):
+            for chave in _CHAMADA_PADRAO:
+                if chave in fonte:
+                    cfg[chave] = fonte[chave]
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def _janela_muse():
+    """Handle da janela principal da app Muse, ou None."""
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    achados = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _cb(hwnd, _lp):
+        if not u.IsWindowVisible(hwnd):
+            return True
+        n = u.GetWindowTextLengthW(hwnd)
+        if n <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(n + 1)
+        u.GetWindowTextW(hwnd, buf, n + 1)
+        titulo = buf.value.lower()
+        if "muse" in titulo or "jarvis" in titulo:
+            achados.append(hwnd)
+        return True
+
+    u.EnumWindows(_cb, 0)
+    return achados[0] if achados else None
+
+
+def _trazer_muse_a_frente(espera):
+    """Abre a app se preciso, espera a janela, maximiza e foca. (ok, via)"""
+    import ctypes
+    u = ctypes.windll.user32
+    hwnd = _janela_muse()
+    via = "ja aberta"
+    if not hwnd:
+        res = _abrir_muse("jarvis")
+        if not res.get("ok"):
+            return False, res.get("erro", "nao consegui abrir a app Muse")
+        via = res.get("via", "aberta agora")
+        limite = time.time() + max(3.0, espera + 5)
+        while time.time() < limite:
+            hwnd = _janela_muse()
+            if hwnd:
+                break
+            time.sleep(0.4)
+        if not hwnd:
+            return False, "a app abriu mas a janela nao apareceu a tempo"
+    # SW_RESTORE=9 (desminimiza), SW_MAXIMIZE=3, depois foco.
+    u.ShowWindow(hwnd, 9)
+    u.ShowWindow(hwnd, 3)
+    u.SetForegroundWindow(hwnd)
+    time.sleep(max(0.5, espera))
+    return True, via
+
+
+def chamada_jarvis():
+    """Abre a app Muse e clica no botao de chamada de voz.
+
+    Nao da para detetar com fiabilidade se ja esta em chamada; para nao
+    clicar duas vezes (o 2o clique podia desligar), pedidos repetidos em
+    menos de 60 s sao ignorados com aviso.
+    """
+    global _ultima_chamada
+    agora = time.time()
+    if agora - _ultima_chamada < 60:
+        return {"ok": True, "chamada": "ignorada",
+                "aviso": "pedido repetido em menos de 60s; se ja estas "
+                         "em chamada, nao cliquei outra vez"}
+    cfg = _config_pc()
+    try:
+        fx = min(0.99, max(0.01, float(cfg["chamada_x"])))
+        fy = min(0.99, max(0.01, float(cfg["chamada_y"])))
+        espera = min(10.0, max(0.5, float(cfg["chamada_espera"])))
+    except (TypeError, ValueError):
+        return {"ok": False,
+                "erro": "chamada_x/chamada_y invalidos no config do agente"}
+    ok, via = _trazer_muse_a_frente(espera)
+    if not ok:
+        return {"ok": False, "erro": via}
+    largura, altura = tamanho_ecra()
+    x, y = int(largura * fx), int(altura * fy)
+    clicar(x, y)
+    _ultima_chamada = agora
+    return {"ok": True, "chamada": "clique enviado", "via": via,
+            "clicou": [x, y], "ecra": [largura, altura],
+            "fracao": [fx, fy],
+            "aviso": "coordenadas frageis: se nao ligou, calibra "
+                     "chamada_x/chamada_y no config.json do agente"}
 
 
 def estado_pc():
@@ -455,11 +720,12 @@ def desligar_pc(segundos=30, reiniciar=False):
     verbo = "reiniciar" if reiniciar else "desligar"
     subprocess.Popen(["shutdown", acao, "/t", str(segundos), "/c",
                       f"O Jarvis vai {verbo} o PC. Para cancelar: shutdown /a"],
-                     shell=False)
+                     shell=False, creationflags=SEM_JANELA)
     return {"ok": True, f"{'reinicia' if reiniciar else 'desliga'}_em_seg": segundos,
             "cancelar": "/pc/cancelar_desligar"}
 
 def cancelar_desligar():
     r = subprocess.run(["shutdown", "/a"], shell=False,
-                       capture_output=True, text=True)
+                       capture_output=True, text=True,
+                       creationflags=SEM_JANELA)
     return {"ok": r.returncode == 0, "detalhe": (r.stdout or r.stderr).strip()}

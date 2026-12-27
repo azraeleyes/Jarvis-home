@@ -23,14 +23,9 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 FICHEIRO_TOKEN = os.path.join(BASE, "ewelink_token.json")
 VERSAO_TOMADA = "1.0-ewelink-cloud"
 # Credenciais publicas da app eWeLink (as mesmas que a comunidade usa:
-# Home Assistant/SonoffLAN). Nao sao credenciais pessoais.
-# Credenciais da app eWeLink: preenche "app_id"/"app_secret" na seccao
-# "ewelink" do config.json (as da app oficial/comunidade SonoffLAN).
-def _app_id():
-    return (_config().get("app_id") or "").strip()
-
-def _app_secret():
-    return (_config().get("app_secret") or "").strip()
+# Home Assistant/SonoffLAN). Nao sao credenciais do utilizador.
+APP_ID = "oeVkj2lYFGnJu5XUtWisfW4utiN4u9Mq"
+APP_SECRET = "6Nz4n0xA8s8qdxQf2GqurZj2Fs55FUvM"
 COOLDOWN_LOGIN = 300  # segundos apos login falhado
 
 _lock = threading.Lock()
@@ -51,13 +46,12 @@ def _config():
 def configurada():
     cfg = _config()
     email = (cfg.get("email") or "").strip()
-    return bool(email and cfg.get("password") and "O_TEU" not in email
-                and cfg.get("app_id") and cfg.get("app_secret"))
+    return bool(email and cfg.get("password") and "O_TEU" not in email)
 
 
 def _assinar(corpo_bytes):
     return base64.b64encode(
-        hmac.new(_app_secret().encode(), corpo_bytes, hashlib.sha256).digest()
+        hmac.new(APP_SECRET.encode(), corpo_bytes, hashlib.sha256).digest()
     ).decode()
 
 
@@ -66,7 +60,7 @@ def _pedido(metodo, caminho, corpo=None, token=None, regiao="eu", timeout=15):
     dados = json.dumps(corpo).encode() if corpo is not None else None
     req = urllib.request.Request(url, data=dados, method=metodo)
     req.add_header("Content-Type", "application/json")
-    req.add_header("X-CK-Appid", _app_id())
+    req.add_header("X-CK-Appid", APP_ID)
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     elif dados:
@@ -187,7 +181,7 @@ def _descobrir_dispositivo():
         escolhido = next((d for d in dispositivos
                           if d.get("deviceid") == alvo), None)
     if escolhido is None:
-        # preferir tomada SONOFF (S26) / com switch
+        # preferir tomada SONOFF (S26) / nome com aquecedor / com switch
         def pontos(d):
             texto = f"{d.get('name','')} {d.get('productModel','')}".lower()
             p = 0

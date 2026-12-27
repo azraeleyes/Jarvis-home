@@ -18,5 +18,14 @@
   "wiz": {
     "ip": "",
     "mac": ""
+  },
+  "ps5": {
+    "user_credential": "",
+    "ip": ""
+  },
+  "pc": {
+    "chamada_x": 0.899,
+    "chamada_y": 0.065,
+    "chamada_espera": 2.5
   }
 }

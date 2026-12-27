@@ -9,6 +9,7 @@ Um agente único, a correr num PC Windows na rede de casa, que expõe uma API HT
 | **Robô Dreame** | estado/bateria, limpar, limpar por divisão pelo nome, pausar/parar/base, sucção, humidade das mopas, mapa/divisões | cloud Dreamehome (EU) + MQTT |
 | **Luz WiZ** | ligar/desligar, brilho, cor RGB, temperatura, cenas | LAN: UDP `38899`, sem cloud |
 | **Tomada SONOFF** | estado, ligar/desligar | cloud eWeLink v2 (EU) |
+| **PlayStation 5** | estado e acordar do modo repouso (WAKEUP) | LAN: descoberta UDP 9302 |
 
 Cada subsistema é um módulo isolado: se um falhar ou estiver desligado, os outros continuam e o `/estado` reporta o problema. Pensado para ser alcançado por uma rede privada (ex.: Tailscale) — **não exponhas a porta à internet**.
 
@@ -21,6 +22,7 @@ Requer Python 3.11 (`py -3.11`).
 3. Copia `config.example.json` para `config.json` e preenche:
    - `dreame`: email/password da app Dreamehome, região (`country`), divisões opcionais.
    - `ewelink`: email/password da app eWeLink, região, `app_id`/`app_secret` da app eWeLink, `device_id` opcional para forçar uma tomada.
+   - `ps5`: `user_credential` obtida uma vez com playactor (login --no-open-urls) e `ip` opcional da consola. Nunca partilhes a credencial.
    - `wiz`: deixa vazio para descoberta automática na LAN, ou força `ip`/`mac`.
 4. Corre `iniciar_oculto.bat`. No primeiro arranque é gerado um `token.txt` aleatório — é a chave de acesso, não o partilhes.
 5. Testa: `http://localhost:8769/estado?token=O_TEU_TOKEN`

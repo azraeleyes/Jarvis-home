@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Jarvis Casa — agente unico no PC (porta 8769).
+"""Jarvis Casa — agente unico no PC do utilizador (porta 8769).
 
 Junta num so processo: PC (programas/ecra/rato/teclado/voz), TVs Samsung,
 robo Dreame, luz WiZ (local) e tomada SONOFF/eWeLink. Token obrigatorio
@@ -11,11 +11,16 @@ Rotas:
   /pc/estado /pc/abrir /pc/listar /pc/volume /pc/desligar /pc/reiniciar
   /pc/cancelar_desligar /pc/ecra /pc/stream /pc/camara /pc/clicar
   /pc/mover /pc/rolar /pc/tecla /pc/escrever /pc/falar
+  /pc/chamada_jarvis  abre a app Muse e clica no botao de voz
+                      (coordenadas frageis, calibrar no config)
   /tv/estado /tv/descobrir /tv/ligar /tv/desligar /tv/tecla/KEY_...
+  /tv/volume?tv=sala&nivel=5   volume absoluto numa so ligacao a TV
   /robo/estado /robo/limpar /robo/limpar_divisao /robo/pausar /robo/parar
   /robo/base /robo/localizar /robo/succao /robo/humidade /robo/divisoes
   /luz/estado /luz/descobrir /luz/ligar /luz/desligar /luz/definir
   /tomada/estado /tomada/ligar /tomada/desligar
+  /ps5/estado /ps5/descobrir /ps5/ligar   acordar a PS5 do repouso
+                      (exige user-credential no config; ver LEIAME)
 """
 import json
 import os
@@ -36,7 +41,7 @@ INICIO = time.time()
 SUBS = {}
 for _nome, _modulo in (("pc", "pc_modulo"), ("tv", "tv_modulo"),
                        ("robo", "robo_modulo"), ("luz", "luz_wiz"),
-                       ("tomada", "tomada_ewelink")):
+                       ("tomada", "tomada_ewelink"), ("ps5", "ps5_modulo")):
     try:
         SUBS[_nome] = __import__(_modulo)
     except Exception as _ex:  # nunca impedir o arranque
@@ -45,21 +50,11 @@ for _nome, _modulo in (("pc", "pc_modulo"), ("tv", "tv_modulo"),
 
 
 def ler_token():
-    caminho = os.path.join(BASE, "token.txt")
     try:
-        with open(caminho, encoding="utf-8") as f:
-            token = f.read().strip()
-        if token:
-            return token
+        with open(os.path.join(BASE, "token.txt"), encoding="utf-8") as f:
+            return f.read().strip()
     except OSError:
-        pass
-    # primeira execucao: gera token aleatorio e guarda localmente
-    import secrets
-    token = secrets.token_hex(16)
-    with open(caminho, "w", encoding="utf-8") as f:
-        f.write(token)
-    print(f"[jarvis] token gerado em token.txt: {token}")
-    return token
+        return ""
 
 
 TOKEN = ler_token()
@@ -117,6 +112,14 @@ def estado_geral(rapido=False):
                            "versao_modulo": tomada.VERSAO_TOMADA})
     else:
         subs["tomada"] = {"ok": False, "erro": "modulo tomada indisponivel"}
+    ps5 = SUBS.get("ps5")
+    if ps5:
+        # descoberta e broadcast UDP (~2,5s): no modo rapido so o resumo
+        subs["ps5"] = (_seguro(ps5.estado) if not rapido else
+                       {"ok": True, "configurada": ps5.configurada(),
+                        "versao_modulo": ps5.VERSAO_PS5})
+    else:
+        subs["ps5"] = {"ok": False, "erro": "modulo ps5 indisponivel"}
     return {"ok": True, "agente": "jarvis-casa", "versao": VERSAO,
             "python": sys.version.split()[0],
             "ativo_ha_segundos": int(time.time() - INICIO),
@@ -213,6 +216,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(pc.escrever_texto(texto) if texto else
                               {"ok": False, "erro": "falta ?texto="},
                               200 if texto else 400)
+        if rota == "/pc/chamada_jarvis":
+            return self._json(_seguro(pc.chamada_jarvis))
         if rota == "/pc/falar":
             texto = unquote(q.get("texto") or "")
             return self._json(pc.falar(texto) if texto else
@@ -242,6 +247,23 @@ class Handler(BaseHTTPRequestHandler):
                 if not tecla.startswith("KEY_"):
                     tecla = "KEY_" + tecla
                 return self._json(tv.enviar_tecla(cfg, tecla, cfg_total))
+            if rota == "/tv/volume":
+                try:
+                    nivel = int(q.get("nivel"))
+                except (TypeError, ValueError):
+                    return self._json(
+                        {"ok": False,
+                         "erro": "usa ?tv=sala|quarto&nivel=0-50"}, 400)
+                if not 0 <= nivel <= 50:
+                    return self._json(
+                        {"ok": False, "erro": "nivel fora do limite 0-50"},
+                        400)
+                try:
+                    intervalo = float(q.get("intervalo_ms", 300)) / 1000
+                except (TypeError, ValueError):
+                    intervalo = 0.3
+                return self._json(tv.definir_volume(
+                    cfg, nivel, cfg_total, intervalo=intervalo))
         return self._json({"ok": False, "erro": "rota tv desconhecida"}, 404)
 
     def _robo(self, rota, q):
@@ -409,6 +431,23 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(tomada.definir(False))
         return self._json({"ok": False, "erro": "rota tomada desconhecida"}, 404)
 
+    def _ps5(self, rota, q):
+        ps5 = SUBS.get("ps5")
+        if not ps5:
+            return self._json({"ok": False,
+                               "erro": "modulo ps5 indisponivel"}, 503)
+        if rota in ("/ps5", "/ps5/estado"):
+            return self._json(_seguro(ps5.estado))
+        if rota == "/ps5/descobrir":
+            encontradas = _seguro(ps5.descobrir)
+            if isinstance(encontradas, dict):  # erro do _seguro
+                return self._json(encontradas)
+            return self._json({"ok": bool(encontradas),
+                               "consolas": encontradas})
+        if rota == "/ps5/ligar":
+            return self._json(_seguro(ps5.ligar))
+        return self._json({"ok": False, "erro": "rota ps5 desconhecida"}, 404)
+
     def do_GET(self):
         u = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
@@ -429,10 +468,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._luz(rota, q)
             if rota == "/tomada" or rota.startswith("/tomada/"):
                 return self._tomada(rota, q)
+            if rota == "/ps5" or rota.startswith("/ps5/"):
+                return self._ps5(rota, q)
             return self._json({"ok": False, "erro": "rota desconhecida",
                                "rotas": ["/estado", "/pc/...", "/tv/...",
                                          "/robo/...", "/luz/...",
-                                         "/tomada/..."]}, 404)
+                                         "/tomada/...", "/ps5/..."]}, 404)
         except Exception as ex:
             return self._json({"ok": False,
                                "erro": f"{type(ex).__name__}: {ex}"}, 500)
