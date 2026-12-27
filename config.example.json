@@ -1,0 +1,22 @@
+{
+  "dreame": {
+    "email": "O_TEU_EMAIL_DA_APP_DREAMEHOME",
+    "password": "A_TUA_PASSWORD_DA_APP_DREAMEHOME",
+    "country": "eu",
+    "did": "",
+    "map_iv": "",
+    "divisoes": {}
+  },
+  "ewelink": {
+    "email": "O_TEU_EMAIL_DA_APP_EWELINK",
+    "password": "A_TUA_PASSWORD_DA_APP_EWELINK",
+    "regiao": "eu",
+    "device_id": "",
+    "app_id": "O_APP_ID_DA_APP_EWELINK",
+    "app_secret": "O_APP_SECRET_DA_APP_EWELINK"
+  },
+  "wiz": {
+    "ip": "",
+    "mac": ""
+  }
+}

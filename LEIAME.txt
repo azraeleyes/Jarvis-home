@@ -1,0 +1,79 @@
+JARVIS CASA — agente unico (PC + TVs + robo Dreame + luz WiZ + tomada SONOFF)
+============================================================================
+Um so programa, uma so porta (8769), um so token. Substitui os agentes
+antigos: pc-agente (8767), ponte TVs (8766) e agente-dreame (8768).
+Corre com Python 3.11 (py -3.11). Sem comandos arbitrarios: so as acoes
+nomeadas abaixo. O Jarvis alcanca-o pela rede privada Tailscale.
+
+INSTALACAO
+----------
+1. Extrai o zip para Transferencias (fica a pasta agente-jarvis).
+2. Corre instalar_dependencias.bat (uma vez; e seguro repetir).
+   A voz local Kokoro e opcional: instalar_voz_local.bat (o modelo ja
+   existe em %USERPROFILE%\muse-voz se ja tinhas o agente do PC).
+3. Preenche o config (passo seguinte).
+4. Abre iniciar_oculto.bat. Deve arrancar sem janela.
+5. Diz ao Jarvis "tenta" — ele le /estado e confirma os 5 subsistemas.
+6. Corre autostart.bat para arrancar com o Windows.
+
+CONFIG (credenciais so no teu PC, nunca no chat)
+-------------------------------------------------
+1. Copia config.example.json e renomeia a copia SO para "config"
+   (o Windows esconde o .json — se renomeares para config.json ficas
+   com config.json.json e nao funciona).
+2. Abre com o Bloco de Notas e preenche:
+   - "dreame": email/password da app Dreamehome (os mesmos do agente
+     antigo; podes copiar do config.json da pasta agente-dreame).
+   - "ewelink": email/password da app eWeLink (a tomada SONOFF).
+   - "wiz": deixa vazio — a luz WiZ e descoberta na rede local.
+     (ip/mac so se quiseres forcar uma lampada especifica.)
+3. Guarda com Ctrl+S. Mantem as aspas e as virgulas como estao.
+ATENCAO: 5 passwords erradas seguidas podem bloquear a conta Dreamehome.
+O agente tem protecao anti-martelo no eWeLink (cooldown de 5 min apos
+login falhado), mas confirma as passwords nas apps antes.
+
+MIGRACAO DOS AGENTES ANTIGOS (sem pressas, por esta ordem)
+----------------------------------------------------------
+1. Instala e testa o Jarvis Casa COM os antigos ainda a correr
+   (portas diferentes, nao chocam).
+2. Copia o tv_config.json da pasta antiga da ponte TVs para esta pasta
+   (preserva o emparelhamento das TVs; sem ele, a TV volta a pedir
+   "Permitir" no ecra na primeira tecla).
+3. Quando o Jarvis confirmar que os 5 subsistemas respondem:
+   - fecha as janelas dos agentes antigos (ou termina os pythonw deles
+     no Gestor de Tarefas);
+   - remove os autostarts antigos: tecla Win+R, escreve shell:startup
+     para atalhos, e/ou no Registo HKCU\...\Run apaga AgenteDreame e
+     os dos agentes PC/TV se existirem;
+   - as pastas antigas podem ficar no disco como reserva.
+4. Reinicia o PC uma vez para confirmar que so o Jarvis Casa arranca.
+
+ENDPOINTS (todos com ?token=... ou header X-Token)
+--------------------------------------------------
+/estado                     resumo dos 5 subsistemas (?rapido=1 salta
+                            leituras lentas)
+/pc/estado /pc/abrir?alvo= /pc/listar?pasta= /pc/volume?acao=subir|descer|mudo
+/pc/desligar /pc/reiniciar (aviso 30s) /pc/cancelar_desligar
+/pc/ecra /pc/stream /pc/camara /pc/clicar /pc/mover /pc/rolar
+/pc/tecla?teclas=ctrl+c /pc/escrever?texto= /pc/falar?texto=
+/tv/estado?tv=sala|quarto /tv/descobrir /tv/ligar /tv/desligar
+/tv/tecla/KEY_MUTE?tv=sala
+/robo/estado /robo/limpar /robo/limpar_divisao?nome=Cozinha&succao=3
+/robo/pausar /robo/parar /robo/base /robo/localizar
+/robo/succao?nivel=silencioso|normal|forte|turbo /robo/humidade?nivel=
+/robo/divisoes (?atualizar=1)
+/luz/estado /luz/descobrir /luz/ligar /luz/desligar
+/luz/definir?brilho=50|cor=255,0,0|temperatura=3000|cena=N
+/tomada/estado /tomada/ligar /tomada/desligar
+
+NOTAS
+-----
+- A luz WiZ e controlada localmente (UDP 38899): o PC tem de estar na
+  mesma rede que a lampada. Se mudares de router, /luz/descobrir volta
+  a encontra-la.
+- A tomada SONOFF vai pela cloud eWeLink (regiao EU). O token fica em
+  ewelink_token.json; se mudares a password da conta, apaga esse
+  ficheiro e reinicia o agente.
+- Se um subsistema estiver em baixo (TV desligada, robo sem config),
+  os outros continuam a funcionar e o /estado diz o que se passa.
+- token.txt e a chave de acesso: nao o partilhes.

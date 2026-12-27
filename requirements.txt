@@ -1,0 +1,8 @@
+requests
+paho-mqtt
+pycryptodome
+cryptography
+pyOpenSSL
+certifi
+pillow
+edge-tts

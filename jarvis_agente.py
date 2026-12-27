@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Jarvis Casa — agente unico no PC (porta 8769).
+
+Junta num so processo: PC (programas/ecra/rato/teclado/voz), TVs Samsung,
+robo Dreame, luz WiZ (local) e tomada SONOFF/eWeLink. Token obrigatorio
+(token.txt), sem shell arbitrario: so endpoints nomeados.
+
+Rotas:
+  /estado                     resumo de todos os subsistemas
+  /pc/estado /pc/abrir /pc/listar /pc/volume /pc/desligar /pc/reiniciar
+  /pc/cancelar_desligar /pc/ecra /pc/stream /pc/camara /pc/clicar
+  /pc/mover /pc/rolar /pc/tecla /pc/escrever /pc/falar
+  /tv/estado /tv/descobrir /tv/ligar /tv/desligar /tv/tecla/KEY_...
+  /robo/estado /robo/limpar /robo/limpar_divisao /robo/pausar /robo/parar
+  /robo/base /robo/localizar /robo/succao /robo/humidade /robo/divisoes
+  /luz/estado /luz/descobrir /luz/ligar /luz/desligar /luz/definir
+  /tomada/estado /tomada/ligar /tomada/desligar
+"""
+import json
+import os
+import sys
+import threading
+import time
+import unicodedata
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs, unquote
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BASE)
+VERSAO = "1.0-jarvis-casa"
+PORTA = 8769
+INICIO = time.time()
+
+# Subsistemas isolados: se um modulo falhar a importar, os outros vivem.
+SUBS = {}
+for _nome, _modulo in (("pc", "pc_modulo"), ("tv", "tv_modulo"),
+                       ("robo", "robo_modulo"), ("luz", "luz_wiz"),
+                       ("tomada", "tomada_ewelink")):
+    try:
+        SUBS[_nome] = __import__(_modulo)
+    except Exception as _ex:  # nunca impedir o arranque
+        SUBS[_nome] = None
+        print(f"[jarvis] subsistema {_nome} indisponivel: {_ex}")
+
+
+def ler_token():
+    caminho = os.path.join(BASE, "token.txt")
+    try:
+        with open(caminho, encoding="utf-8") as f:
+            token = f.read().strip()
+        if token:
+            return token
+    except OSError:
+        pass
+    # primeira execucao: gera token aleatorio e guarda localmente
+    import secrets
+    token = secrets.token_hex(16)
+    with open(caminho, "w", encoding="utf-8") as f:
+        f.write(token)
+    print(f"[jarvis] token gerado em token.txt: {token}")
+    return token
+
+
+TOKEN = ler_token()
+_lock_tv = threading.Lock()
+
+
+def _norm(s):
+    s = unicodedata.normalize("NFKD", str(s or "").strip().lower())
+    return "".join(c for c in s if not unicodedata.combining(c))
+
+
+def _seguro(funcao, *args, **kwargs):
+    try:
+        return funcao(*args, **kwargs)
+    except Exception as ex:
+        return {"ok": False, "erro": f"{type(ex).__name__}: {ex}"}
+
+
+def estado_geral(rapido=False):
+    subs = {}
+    pc = SUBS.get("pc")
+    subs["pc"] = _seguro(pc.estado_pc) if pc else {"ok": False, "erro": "modulo pc indisponivel"}
+    tv = SUBS.get("tv")
+    subs["tv"] = _seguro(tv.estado_todas) if tv else {"ok": False, "erro": "modulo tv indisponivel"}
+    robo = SUBS.get("robo")
+    if robo:
+        cfg = robo.ler_config()
+        info = {"ok": True, "versao_modulo": robo.VERSAO_ROBO,
+                "dependencias_em_falta": robo.deps_estado(),
+                "config_preenchida": bool(cfg.get("email") and cfg.get("password")
+                                          and "O_TEU" not in str(cfg.get("email"))),
+                "ligado_cloud": robo.ROBO.proto is not None,
+                "ultimo_erro": robo.ROBO.erro,
+                "divisoes_mapa": ([d["nome"] for d in robo.ROBO._cache_divisoes[1]["divisoes"]]
+                                  if robo.ROBO._cache_divisoes else None)}
+        if not rapido and info["config_preenchida"]:
+            if robo.ROBO.garantir():
+                try:
+                    info["robo"] = robo.ROBO.propriedades()
+                    info["modelo"] = (robo.ROBO.info or {}).get("model")
+                except Exception as ex:
+                    info["robo_erro"] = f"{type(ex).__name__}: {ex}"
+            else:
+                info["robo_erro"] = robo.ROBO.erro
+        subs["robo"] = info
+    else:
+        subs["robo"] = {"ok": False, "erro": "modulo robo indisponivel"}
+    luz = SUBS.get("luz")
+    subs["luz"] = (_seguro(luz.estado) if luz and not rapido else
+                   {"ok": bool(luz), "versao_modulo": getattr(luz, "VERSAO_LUZ", None)})
+    tomada = SUBS.get("tomada")
+    if tomada:
+        subs["tomada"] = (_seguro(tomada.estado) if not rapido else
+                          {"ok": True, "configurada": tomada.configurada(),
+                           "versao_modulo": tomada.VERSAO_TOMADA})
+    else:
+        subs["tomada"] = {"ok": False, "erro": "modulo tomada indisponivel"}
+    return {"ok": True, "agente": "jarvis-casa", "versao": VERSAO,
+            "python": sys.version.split()[0],
+            "ativo_ha_segundos": int(time.time() - INICIO),
+            "subsistemas": subs}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _json(self, obj, codigo=200):
+        corpo = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(codigo)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(corpo)))
+        self.end_headers()
+        self.wfile.write(corpo)
+
+    def _jpeg(self, jpeg, cabecalhos=None):
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(jpeg)))
+        for k, v in (cabecalhos or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(jpeg)
+
+    # ---------------- subsistemas ----------------
+    def _pc(self, rota, q):
+        pc = SUBS.get("pc")
+        if not pc:
+            return self._json({"ok": False, "erro": "modulo pc indisponivel"}, 503)
+        if rota in ("/pc", "/pc/estado"):
+            return self._json(pc.estado_pc())
+        if rota == "/pc/abrir":
+            alvo = unquote(q.get("alvo") or "")
+            return self._json(pc.abrir(alvo) if alvo else
+                              {"ok": False, "erro": "falta ?alvo="},
+                              200 if alvo else 400)
+        if rota == "/pc/listar":
+            return self._json(pc.listar(q.get("pasta") or "casa"))
+        if rota == "/pc/volume":
+            return self._json(pc.volume(q.get("acao") or "",
+                                        int(q.get("vezes", 1))))
+        if rota == "/pc/desligar":
+            return self._json(pc.desligar_pc(int(q.get("segundos", 30))))
+        if rota == "/pc/reiniciar":
+            return self._json(pc.desligar_pc(int(q.get("segundos", 30)),
+                                             reiniciar=True))
+        if rota == "/pc/cancelar_desligar":
+            return self._json(pc.cancelar_desligar())
+        if rota == "/pc/ecra":
+            largura = max(320, min(int(q.get("largura", 1280)), 2560))
+            qualidade = max(20, min(int(q.get("qualidade", 70)), 95))
+            jpeg, lr, ar, li, ai = pc.captura_ecra(largura, qualidade)
+            return self._jpeg(jpeg, {"X-Ecra-Real": f"{lr}x{ar}",
+                                     "X-Ecra-Imagem": f"{li}x{ai}"})
+        if rota == "/pc/stream":
+            largura = max(320, min(int(q.get("largura", 960)), 1920))
+            fps = max(1, min(int(q.get("fps", 5)), 15))
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "multipart/x-mixed-replace; boundary=fotograma")
+            self.end_headers()
+            try:
+                while True:
+                    jpeg, *_ = pc.captura_ecra(largura, 55)
+                    self.wfile.write(b"--fotograma\r\nContent-Type: image/jpeg\r\n")
+                    self.wfile.write(f"Content-Length: {len(jpeg)}\r\n\r\n".encode())
+                    self.wfile.write(jpeg + b"\r\n")
+                    time.sleep(1.0 / fps)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if rota == "/pc/camara":
+            jpeg, largura, altura = pc.captura_camara(int(q.get("indice", 0)))
+            return self._jpeg(jpeg, {"X-Camara": f"{largura}x{altura}"})
+        if rota == "/pc/clicar":
+            return self._json(pc.clicar(int(q.get("x", 0)), int(q.get("y", 0)),
+                                        q.get("botao") or "esquerdo",
+                                        int(q.get("vezes", 1))))
+        if rota == "/pc/mover":
+            return self._json(pc.mover_rato(int(q.get("x", 0)), int(q.get("y", 0))))
+        if rota == "/pc/rolar":
+            return self._json(pc.rolar(int(q.get("x", 0)), int(q.get("y", 0)),
+                                       int(q.get("passos", -3))))
+        if rota == "/pc/tecla":
+            combinacao = unquote(q.get("teclas") or "")
+            return self._json(pc.premir_teclas(combinacao) if combinacao else
+                              {"ok": False, "erro": "falta ?teclas="},
+                              200 if combinacao else 400)
+        if rota == "/pc/escrever":
+            texto = unquote(q.get("texto") or "")
+            return self._json(pc.escrever_texto(texto) if texto else
+                              {"ok": False, "erro": "falta ?texto="},
+                              200 if texto else 400)
+        if rota == "/pc/falar":
+            texto = unquote(q.get("texto") or "")
+            return self._json(pc.falar(texto) if texto else
+                              {"ok": False, "erro": "falta ?texto="},
+                              200 if texto else 400)
+        return self._json({"ok": False, "erro": "rota pc desconhecida"}, 404)
+
+    def _tv(self, rota, q):
+        tv = SUBS.get("tv")
+        if not tv:
+            return self._json({"ok": False, "erro": "modulo tv indisponivel"}, 503)
+        with _lock_tv:
+            cfg_total = tv.carregar_config()
+            cfg = tv.cfg_tv(cfg_total, q.get("tv") or "sala")
+            if rota in ("/tv", "/tv/estado"):
+                if q.get("tv"):
+                    return self._json(tv.estado_tv(cfg))
+                return self._json(tv.estado_todas())
+            if rota == "/tv/descobrir":
+                return self._json(tv.descobrir())
+            if rota == "/tv/ligar":
+                return self._json(tv.ligar_tv(cfg, cfg_total))
+            if rota == "/tv/desligar":
+                return self._json(tv.desligar_tv(cfg, cfg_total))
+            if rota.startswith("/tv/tecla/"):
+                tecla = rota.split("/", 3)[3].upper()
+                if not tecla.startswith("KEY_"):
+                    tecla = "KEY_" + tecla
+                return self._json(tv.enviar_tecla(cfg, tecla, cfg_total))
+        return self._json({"ok": False, "erro": "rota tv desconhecida"}, 404)
+
+    def _robo(self, rota, q):
+        robo = SUBS.get("robo")
+        if not robo:
+            return self._json({"ok": False, "erro": "modulo robo indisponivel"}, 503)
+        ROBO = robo.ROBO
+        if rota in ("/robo", "/robo/estado"):
+            return self._json(estado_geral(rapido=q.get("rapido") == "1")
+                              ["subsistemas"]["robo"])
+        if rota in ("/robo/divisoes", "/robo/mapa"):
+            if q.get("config") == "1":
+                cfg = robo.divisoes_config()
+                return self._json({"ok": bool(cfg), "fonte": "config",
+                                   "divisoes": cfg})
+            reais = ROBO.divisoes_reais(forcar=q.get("atualizar") == "1")
+            if reais.get("ok"):
+                return self._json({"ok": True, "fonte": "mapa",
+                                   "via": reais.get("fonte"),
+                                   "modelo": reais.get("modelo"),
+                                   "divisoes": {d["nome"]: d["id"]
+                                                for d in reais["divisoes"]},
+                                   "detalhe": reais["divisoes"],
+                                   "diagnostico": reais.get("diagnostico")})
+            cfg = robo.divisoes_config()
+            return self._json({"ok": bool(cfg),
+                               "fonte": "config" if cfg else None,
+                               "divisoes": cfg, "erro_mapa": reais.get("erro"),
+                               "diagnostico": reais.get("diagnostico")})
+        if not ROBO.garantir():
+            return self._json({"ok": False, "erro": ROBO.erro}, 503)
+        try:
+            simples = {"/robo/limpar": "limpar", "/robo/pausar": "pausar",
+                       "/robo/parar": "parar", "/robo/base": "base",
+                       "/robo/localizar": "localizar"}
+            if rota in simples:
+                res = ROBO.acao(simples[rota])
+                return self._json({"ok": robo.resultado_ok(res),
+                                   "acao": simples[rota], "resposta": res})
+            if rota == "/robo/limpar_divisao":
+                reais = ROBO.divisoes_reais()
+                if reais.get("ok"):
+                    mapa_nomes = {_norm(d["nome"]): d["id"]
+                                  for d in reais["divisoes"]}
+                    fonte = "mapa"
+                else:
+                    mapa_nomes = {_norm(k): v
+                                  for k, v in robo.divisoes_config().items()}
+                    fonte = "config"
+                pedidos = [p.strip() for p in str(q.get("nome") or "").split(",")
+                           if p.strip()]
+                if q.get("id"):
+                    pedidos += [p.strip() for p in str(q["id"]).split(",")
+                                if p.strip()]
+                if not pedidos:
+                    return self._json({"ok": False,
+                                       "erro": "usa ?nome=<divisao> ou ?id=<segmento>",
+                                       "conhecidas": sorted(mapa_nomes),
+                                       "fonte": fonte}, 400)
+                segmentos, nomes = [], []
+                for pedido in pedidos:
+                    seg = mapa_nomes.get(_norm(pedido))
+                    if seg is None and pedido.isdigit():
+                        seg = int(pedido)
+                    if seg is None:
+                        return self._json({"ok": False,
+                                           "erro": f"divisao '{pedido}' nao encontrada",
+                                           "conhecidas": sorted(mapa_nomes),
+                                           "fonte": fonte}, 400)
+                    segmentos.append(int(seg))
+                    nomes.append(pedido)
+                vezes = max(1, min(3, int(q.get("vezes", 1))))
+                succao = int(q.get("succao", 1))
+                agua = int(q.get("agua", 2))
+                dados = {"selects": [[seg, vezes, succao, agua, 1]
+                                     for seg in segmentos]}
+                params = [{"piid": robo.PROP["status"][1], "value": 18},
+                          {"piid": 10,
+                           "value": json.dumps(dados, separators=(",", ":"))}]
+                res = ROBO.acao("custom", params)
+                return self._json({"ok": robo.resultado_ok(res),
+                                   "divisoes": nomes, "segmentos": segmentos,
+                                   "fonte": fonte, "resposta": res})
+            if rota in ("/robo/succao", "/robo/sucao"):
+                nivel = _norm(q.get("nivel"))
+                valor = robo.SUCCAO.get(nivel)
+                if valor is None and nivel.isdigit() and 0 <= int(nivel) <= 3:
+                    valor = int(nivel)
+                if valor is None:
+                    return self._json({"ok": False, "erro":
+                                       "nivel: silencioso|normal|forte|turbo ou 0-3"}, 400)
+                res = ROBO.definir("succao", valor)
+                return self._json({"ok": robo.resultado_ok(res),
+                                   "succao": valor, "resposta": res})
+            if rota == "/robo/humidade":
+                nivel = _norm(q.get("nivel"))
+                valor = robo.HUMIDADE.get(nivel)
+                if valor is None and nivel.isdigit() and 1 <= int(nivel) <= 32:
+                    valor = int(nivel)
+                if valor is None:
+                    return self._json({"ok": False, "erro":
+                                       "nivel: baixa|media|alta ou 1-32"}, 400)
+                mapa = {1: 8, 2: 16, 3: 24}
+                res = ROBO.definir("humidade_mopa", mapa.get(valor, valor))
+                return self._json({"ok": robo.resultado_ok(res),
+                                   "humidade": valor, "resposta": res})
+        except Exception as ex:
+            ROBO.proto = None
+            return self._json({"ok": False,
+                               "erro": f"{type(ex).__name__}: {ex}"}, 502)
+        return self._json({"ok": False, "erro": "rota robo desconhecida"}, 404)
+
+    def _luz(self, rota, q):
+        luz = SUBS.get("luz")
+        if not luz:
+            return self._json({"ok": False, "erro": "modulo luz indisponivel"}, 503)
+        if rota in ("/luz", "/luz/estado"):
+            return self._json(luz.estado())
+        if rota == "/luz/descobrir":
+            encontradas = luz.descobrir()
+            return self._json({"ok": bool(encontradas),
+                               "lampadas": encontradas})
+        if rota == "/luz/ligar":
+            return self._json(luz.definir({"state": True}))
+        if rota == "/luz/desligar":
+            return self._json(luz.definir({"state": False}))
+        if rota == "/luz/definir":
+            params = {}
+            if q.get("ligada") is not None:
+                params["state"] = q["ligada"] in ("1", "true", "sim", "on")
+            if q.get("brilho"):
+                params["state"] = True
+                params["dimming"] = max(10, min(int(q["brilho"]), 100))
+            if q.get("cor"):
+                partes = [int(p) for p in q["cor"].split(",")]
+                if len(partes) != 3:
+                    return self._json({"ok": False,
+                                       "erro": "cor: r,g,b (0-255)"}, 400)
+                params["state"] = True
+                params["r"], params["g"], params["b"] = \
+                    [max(0, min(p, 255)) for p in partes]
+            if q.get("temperatura"):
+                params["state"] = True
+                params["temp"] = max(2200, min(int(q["temperatura"]), 6500))
+            if q.get("cena"):
+                params["state"] = True
+                params["sceneId"] = int(q["cena"])
+            if not params:
+                return self._json({"ok": False, "erro":
+                                   "usa ?ligada=1|0 ?brilho=10-100 ?cor=r,g,b "
+                                   "?temperatura=2200-6500 ?cena=N"}, 400)
+            return self._json(luz.definir(params))
+        return self._json({"ok": False, "erro": "rota luz desconhecida"}, 404)
+
+    def _tomada(self, rota, q):
+        tomada = SUBS.get("tomada")
+        if not tomada:
+            return self._json({"ok": False,
+                               "erro": "modulo tomada indisponivel"}, 503)
+        if rota in ("/tomada", "/tomada/estado"):
+            return self._json(tomada.estado())
+        if rota == "/tomada/ligar":
+            return self._json(tomada.definir(True))
+        if rota == "/tomada/desligar":
+            return self._json(tomada.definir(False))
+        return self._json({"ok": False, "erro": "rota tomada desconhecida"}, 404)
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        rota = _norm(unquote(u.path)).rstrip("/") or "/"
+        token = q.get("token") or self.headers.get("X-Token")
+        if not TOKEN or token != TOKEN:
+            return self._json({"ok": False, "erro": "token invalido"}, 401)
+        try:
+            if rota in ("/", "/estado"):
+                return self._json(estado_geral(rapido=q.get("rapido") == "1"))
+            if rota == "/pc" or rota.startswith("/pc/"):
+                return self._pc(rota, q)
+            if rota == "/tv" or rota.startswith("/tv/"):
+                return self._tv(rota, q)
+            if rota == "/robo" or rota.startswith("/robo/"):
+                return self._robo(rota, q)
+            if rota == "/luz" or rota.startswith("/luz/"):
+                return self._luz(rota, q)
+            if rota == "/tomada" or rota.startswith("/tomada/"):
+                return self._tomada(rota, q)
+            return self._json({"ok": False, "erro": "rota desconhecida",
+                               "rotas": ["/estado", "/pc/...", "/tv/...",
+                                         "/robo/...", "/luz/...",
+                                         "/tomada/..."]}, 404)
+        except Exception as ex:
+            return self._json({"ok": False,
+                               "erro": f"{type(ex).__name__}: {ex}"}, 500)
+
+
+if __name__ == "__main__":
+    print(f"Jarvis Casa {VERSAO} na porta {PORTA} "
+          f"(token {'ok' if TOKEN else 'EM FALTA'}; subsistemas: "
+          + ", ".join(n for n, m in SUBS.items() if m) + ")")
+    ThreadingHTTPServer(("0.0.0.0", PORTA), Handler).serve_forever()
