@@ -1,4 +1,4 @@
-JARVIS CASA — agente unico (PC + TVs + robo Dreame + luz WiZ + tomada SONOFF)
+JARVIS CASA — agente unico (PC + TVs + robo Dreame + luz WiZ + tomada SONOFF + PS5)
 ============================================================================
 Um so programa, uma so porta (8769), um so token. Substitui os agentes
 antigos: pc-agente (8767), ponte TVs (8766) e agente-dreame (8768).
@@ -27,6 +27,8 @@ CONFIG (credenciais so no teu PC, nunca no chat)
    - "ewelink": email/password da app eWeLink (a tomada SONOFF).
    - "wiz": deixa vazio — a luz WiZ e descoberta na rede local.
      (ip/mac so se quiseres forcar uma lampada especifica.)
+   - "ps5": user_credential da PlayStation (ver seccao PS5 abaixo);
+     "ip" opcional, so se a descoberta nao a encontrar.
 3. Guarda com Ctrl+S. Mantem as aspas e as virgulas como estao.
 ATENCAO: 5 passwords erradas seguidas podem bloquear a conta Dreamehome.
 O agente tem protecao anti-martelo no eWeLink (cooldown de 5 min apos
@@ -56,8 +58,18 @@ ENDPOINTS (todos com ?token=... ou header X-Token)
 /pc/desligar /pc/reiniciar (aviso 30s) /pc/cancelar_desligar
 /pc/ecra /pc/stream /pc/camara /pc/clicar /pc/mover /pc/rolar
 /pc/tecla?teclas=ctrl+c /pc/escrever?texto= /pc/falar?texto=
+/pc/chamada_jarvis          abre/maximiza a app Muse e clica no
+                            botao de chamada de voz por coordenadas
+                            relativas (FRAGIL: calibrar "chamada_x"/
+                            "chamada_y" na seccao "pc" do config.json;
+                            inicial 0.585/0.925, app maximizada).
+                            Repeticoes <60s ignoradas (nao desligar
+                            chamada em curso com 2o clique).
 /tv/estado?tv=sala|quarto /tv/descobrir /tv/ligar /tv/desligar
 /tv/tecla/KEY_MUTE?tv=sala
+/tv/volume?tv=sala&nivel=5   volume absoluto 0-50 numa so ligacao
+                            a TV (30x descer + Nx subir, ~100ms/tecla;
+                            antes eram 30+N pedidos separados, ~48s)
 /robo/estado /robo/limpar /robo/limpar_divisao?nome=Cozinha&succao=3
 /robo/pausar /robo/parar /robo/base /robo/localizar
 /robo/succao?nivel=silencioso|normal|forte|turbo /robo/humidade?nivel=
@@ -65,6 +77,10 @@ ENDPOINTS (todos com ?token=... ou header X-Token)
 /luz/estado /luz/descobrir /luz/ligar /luz/desligar
 /luz/definir?brilho=50|cor=255,0,0|temperatura=3000|cena=N
 /tomada/estado /tomada/ligar /tomada/desligar
+/ps5/estado /ps5/descobrir /ps5/ligar /ps5/desligar
+/ps5/botao?nome=ps /ps5/jogos /ps5/abrir?nome= /ps5/transicoes
+/golo (?vezes=5&intervalo_ms=450&luz=1&aquario=1) pisca luz WC azul/branco
+  + luzes do aquario e repoe o estado anterior; cooldown anti-spam 20s
 
 NOTAS
 -----
@@ -77,3 +93,57 @@ NOTAS
 - Se um subsistema estiver em baixo (TV desligada, robo sem config),
   os outros continuam a funcionar e o /estado diz o que se passa.
 - token.txt e a chave de acesso: nao o partilhes.
+
+PS5 — ACORDAR DO MODO DE REPOUSO ("liga a Playstation")
+--------------------------------------------------------
+O agente descobre a PS5 na rede local (broadcast UDP 9302 na PS5 (987 na PS4), protocolo
+second-screen) e manda-lhe o sinal de despertar (WAKEUP). Nao se
+instala nada na consola — a Sony nao deixa; isto e so rede local,
+o PC tem de estar na mesma rede que a PS5.
+
+1. NA PS5 (uma vez): Definicoes > Sistema > Poupanca de energia >
+   Funcionalidades disponiveis no modo de repouso:
+     - "Manter ligacao a Internet" .................. LIGADO
+     - "Ativar ligar a PS5 a partir da rede" ........ LIGADO
+   Sem isto, em repouso a consola nem responde a descoberta.
+   (O modo de repouso passa a gastar um pouco mais de energia.)
+2. TESTA A DESCOBERTA: com a PS5 ligada ou em repouso, pede ao
+   Jarvis para ver /ps5/estado. Deve responder encontrada: true,
+   tipo PS5, estado "ligada" ou "repouso". Se nao encontrar, mete
+   o IP fixo da consola em "ps5" > "ip" no config.json (ve o IP em
+   Definicoes > Rede > Estado da ligacao) e reinicia o agente.
+3. A CREDENCIAL (obrigatoria para acordar): a PS5 so aceita o
+   WAKEUP com a "user-credential" certa — e o ID da tua conta PSN
+   em hexadecimal, obtido no emparelhamento second-screen. Sem ela
+   a consola ignora o sinal em silencio e /ps5/ligar diz-te isso
+   mesmo (nao finge que acordou). O emparelhamento completo nao
+   esta implementado no agente; tens de fornecer a credencial:
+     a) Forma conhecida: emparelhar uma vez com uma ferramenta
+        open-source no PC (ex.: "playactor" ou "ps4-waker", do
+        GitHub). Elas pedem o codigo de 8 digitos que a PS5 mostra
+        em Definicoes > Sistema > Reproducao remota > Ligar
+        dispositivo (ou na app PS Remote Play) e no fim mostram/
+        guardam a credencial (um numero hexadecimal comprido).
+     b) Copia esse hexadecimal para o config.json do agente:
+          "ps5": {"user_credential": "COLA_AQUI_O_HEXADECIMAL", "ip": ""}
+        (Se o teu config.json ainda nao tiver a seccao "ps5",
+        acrescenta-a antes da ultima } com uma virgula na linha
+        anterior, como nas outras seccoes.)
+     c) Guarda (Ctrl+S), reinicia o agente e testa /ps5/ligar com
+        a consola em repouso.
+   A credencial fica so no teu PC, como as outras passwords: nunca
+   a mandes no chat nem em capturas de ecra.
+4. POR VOZ: "Hey Jarvis, liga a Playstation" acorda a consola e
+   mete a TV da sala na fonte dela. "Mete na Playstation" so muda
+   a TV. "Desliga a Playstation" mete-a em repouso. "Que jogo esta
+   na Playstation" le o estado (a PS5 nao anuncia o jogo atual na
+   descoberta, ao contrario da PS4: so ligada/repouso, nome e IP).
+   "Botao PS na Playstation" manda go-home pelo canal de controlo
+   Remote Play (efeito por confirmar na consola). Outros botoes e
+   abrir jogo por nome NAO dao por este protocolo: botoes viajam
+   dentro da sessao de stream (video) e o start-title era da PS4.
+   O registo nome -> title ID fica em ps5_jogos.json
+   (/ps5/jogos/registar?nome=fc 26&title_id=PPSA01234) para quando
+   houver via segura. Transicoes ligada/repouso: /ps5/transicoes,
+   sem notificacoes; vigia continua so com "vigia_estado": true
+   na seccao "ps5" do config.json + reiniciar o agente.

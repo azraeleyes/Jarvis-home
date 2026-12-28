@@ -1,0 +1,4 @@
+{
+  "jogos": {},
+  "_nota": "nome falado -> title ID (ex.: PPSA01234). Registar via /ps5/jogos/registar?nome=fc 26&title_id=PPSA01234"
+}

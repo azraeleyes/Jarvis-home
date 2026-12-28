@@ -384,5 +384,9 @@ def desligar_tv(cfg, cfg_total=None):
 
 def estado_todas():
     cfg = carregar_config()
-    return {"ok": True, "versao_modulo": VERSAO_TV,
-            "tvs": {n: estado_tv(d) for n, d in cfg["tvs"].items()}}
+    from concurrent.futures import ThreadPoolExecutor
+    itens = list(cfg["tvs"].items())
+    with ThreadPoolExecutor(max_workers=max(1, len(itens))) as ex:
+        futuros = {n: ex.submit(estado_tv, d, 1.2) for n, d in itens}
+        tvs = {n: f.result() for n, f in futuros.items()}
+    return {"ok": True, "versao_modulo": VERSAO_TV, "tvs": tvs}

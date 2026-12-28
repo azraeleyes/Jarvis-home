@@ -9,7 +9,8 @@ Um agente único, a correr num PC Windows na rede de casa, que expõe uma API HT
 | **Robô Dreame** | estado/bateria, limpar, limpar por divisão pelo nome, pausar/parar/base, sucção, humidade das mopas, mapa/divisões | cloud Dreamehome (EU) + MQTT |
 | **Luz WiZ** | ligar/desligar, brilho, cor RGB, temperatura, cenas | LAN: UDP `38899`, sem cloud |
 | **Tomada SONOFF** | estado, ligar/desligar | cloud eWeLink v2 (EU) |
-| **PlayStation 5** | estado e acordar do modo repouso (WAKEUP) | LAN: descoberta UDP 9302 |
+| **PlayStation 5** | estado, acordar do repouso (WAKEUP), pôr em repouso e botão PS via Remote Play, registo de jogos, transições ligada/repouso | LAN: descoberta UDP 9302 + sessão Remote Play registada (playactor) |
+| **Efeito golo** | pisca a luz WiZ azul/branco + tomada e repõe o estado anterior | local |
 
 Cada subsistema é um módulo isolado: se um falhar ou estiver desligado, os outros continuam e o `/estado` reporta o problema. Pensado para ser alcançado por uma rede privada (ex.: Tailscale) — **não exponhas a porta à internet**.
 
@@ -48,6 +49,8 @@ Todos exigem `?token=...` ou header `X-Token`. Respostas JSON.
 /robo/divisoes (?atualizar=1)
 /luz/estado|descobrir|ligar|desligar|definir?brilho=50|cor=255,0,0|temperatura=3000|cena=N
 /tomada/estado|ligar|desligar
+/ps5/estado|descobrir|ligar|desligar|botao?nome=ps|jogos|abrir?nome=|transicoes
+/golo (?vezes=5&intervalo_ms=450&luz=1&aquario=1)
 ```
 
 ## Segurança
@@ -61,6 +64,7 @@ Todos exigem `?token=...` ou header `X-Token`. Respostas JSON.
 
 - Sem API oficial Dreame: usa a cloud Dreamehome como a app; se a Dreame mudar o protocolo, pode partir. Limpeza por divisão depende dos nomes definidos no mapa da app.
 - TVs: só Samsung com a API local (`:8001`/`:8002`); ligar depende de Wake-on-LAN e da TV aceitar.
+- PS5: pôr em repouso/botão PS exige sessão Remote Play registada no PC (playactor, `~/.config/playactor/credentials.json`); a PS5 não anuncia o jogo atual na descoberta (só ligada/repouso, nome e IP), e abrir jogo por nome não é suportado por este protocolo — o registo nome→title ID (`ps5_jogos.json`) fica pronto para uma via futura. Vigia de transições só com `"vigia_estado": true` na secção `ps5` do config.
 - WiZ: o PC tem de estar na mesma rede que a lâmpada.
 - eWeLink: cloud, região EU por omissão; precisas de `app_id`/`app_secret` válidos no config.
 - Windows apenas (batch files, `py -3.11`, voz/SAPI). Testado em uso doméstico real, sem garantias.

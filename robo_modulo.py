@@ -1175,7 +1175,7 @@ class Robo:
         Nunca inclui object_names/uid/did/chaves no diagnostico.
         """
         agora = time.time()
-        if not forcar and self._cache_divisoes and agora - self._cache_divisoes[0] < 120:
+        if not forcar and self._cache_divisoes and agora - self._cache_divisoes[0] < 600:
             return self._cache_divisoes[1]
         diagnostico = []
         cfg = ler_config()

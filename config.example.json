@@ -15,17 +15,18 @@
     "app_id": "O_APP_ID_DA_APP_EWELINK",
     "app_secret": "O_APP_SECRET_DA_APP_EWELINK"
   },
+  "pc": {
+    "chamada_x": 0.585,
+    "chamada_y": 0.925,
+    "chamada_espera": 2.5
+  },
   "wiz": {
     "ip": "",
     "mac": ""
   },
   "ps5": {
     "user_credential": "",
-    "ip": ""
-  },
-  "pc": {
-    "chamada_x": 0.899,
-    "chamada_y": 0.065,
-    "chamada_espera": 2.5
+    "ip": "",
+    "vigia_estado": false
   }
 }

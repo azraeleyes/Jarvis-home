@@ -8,6 +8,7 @@ import platform
 import socket
 import subprocess
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
@@ -16,10 +17,11 @@ from urllib.parse import urlparse, parse_qs, unquote
 SEM_JANELA = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 INICIO = time.time()
-VERSAO_PC = "2.7-ecra-rapido (modulo pc)"
+VERSAO_PC = "2.9-esperas-elemento (modulo pc)"
 CAPACIDADES = ["abrir", "listar", "volume", "desligar_pc", "reiniciar_pc",
                "ecra", "clicar", "mover", "rolar", "tecla", "escrever",
-               "camara", "falar", "chamada_jarvis"]
+               "camara", "falar", "chamada_jarvis", "olhar_ecra",
+               "olhar_continuo"]
 
 # Programas conhecidos: nome amigavel -> executavel/comando
 PROGRAMAS = {
@@ -223,6 +225,32 @@ def _abrir_muse(alvo):
 
 
 def abrir(alvo):
+    """Abre e verifica pos-acao (roubado a Opensky, 2026-12-28):
+    espera ate 4s que a janela da frente mude; devolve verificado
+    True/False para nao declarar sucesso as cegas."""
+    try:
+        antes = _titulo_janela_frente()
+    except Exception:
+        antes = None
+    res = _abrir_sem_verificar(alvo)
+    if not res.get("ok") or antes is None:
+        return res
+    limite = time.time() + 4.0
+    while time.time() < limite:
+        time.sleep(0.4)
+        try:
+            agora = _titulo_janela_frente()
+        except Exception:
+            break
+        if agora and agora != antes:
+            res["verificado"] = True
+            res["janela_frente"] = agora
+            return res
+    res["verificado"] = False
+    return res
+
+
+def _abrir_sem_verificar(alvo):
     alvo = alvo.strip()
     chave = alvo.lower()
     if chave in JOGOS_STEAM:
@@ -325,14 +353,45 @@ def captura_ecra(largura_max=1280, qualidade=70):
             imagem.size[0], imagem.size[1])
 
 
+# Takeover pelo rato (roubado a DeskDive/Freefall, 2026-12-28):
+# durante uma sequencia automatica, se o cursor aparecer longe da
+# ultima posicao que NOS pusemos, foi o utilizador a mexer: parar.
+_ULTIMA_POS_AUTO = {"pos": None, "quando": 0.0}
+
+def posicao_rato():
+    import ctypes
+    class _P(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+    p = _P()
+    ctypes.windll.user32.GetCursorPos(ctypes.byref(p))
+    return (p.x, p.y)
+
+def _takeover_detetado(tolerancia=60, janela_seg=10.0):
+    """Puro-ish: compara cursor atual com a ultima posicao automatica."""
+    pos, quando = _ULTIMA_POS_AUTO["pos"], _ULTIMA_POS_AUTO["quando"]
+    if pos is None or time.time() - quando > janela_seg:
+        return False
+    try:
+        x, y = posicao_rato()
+    except Exception:
+        return False
+    return abs(x - pos[0]) > tolerancia or abs(y - pos[1]) > tolerancia
+
+def _registar_pos_auto(x, y):
+    _ULTIMA_POS_AUTO.update(pos=(int(x), int(y)), quando=time.time())
+
+
 def mover_rato(x, y):
     import ctypes
     ctypes.windll.user32.SetCursorPos(int(x), int(y))
     return {"ok": True, "rato_em": [int(x), int(y)]}
 
 
-def clicar(x, y, botao="esquerdo", vezes=1):
+def clicar(x, y, botao="esquerdo", vezes=1, verificar_takeover=False):
     import ctypes
+    if verificar_takeover and _takeover_detetado():
+        return {"ok": False, "erro": "takeover: rato mexido pelo "
+                "utilizador, acao automatica parada"}
     u = ctypes.windll.user32
     eventos = {"esquerdo": (0x0002, 0x0004), "direito": (0x0008, 0x0010),
                "meio": (0x0020, 0x0040)}
@@ -340,6 +399,7 @@ def clicar(x, y, botao="esquerdo", vezes=1):
         return {"ok": False, "erro": "botao: esquerdo, direito ou meio"}
     baixo, cima = eventos[botao]
     u.SetCursorPos(int(x), int(y))
+    _registar_pos_auto(x, y)
     time.sleep(0.05)
     for _ in range(max(1, min(int(vezes), 3))):
         u.mouse_event(baixo, 0, 0, 0, 0)
@@ -473,6 +533,14 @@ _voz_estado = {"ultimo_motor": None, "erros": []}
 
 
 def _trabalhador_voz():
+    # Pre-aquecer o Kokoro em segundo plano: a 1a frase nao paga a
+    # carga do modelo. Falha em silencio (fallback trata na hora).
+    try:
+        pasta = os.path.join(os.path.expanduser("~"), "muse-voz")
+        if os.path.exists(os.path.join(pasta, "kokoro-v1.0.onnx")):
+            _garantir_proc_voz()
+    except Exception:
+        pass
     while True:
         texto = _fila_voz.get()
         try:
@@ -482,7 +550,6 @@ def _trabalhador_voz():
         _fila_voz.task_done()
 
 
-_threading.Thread(target=_trabalhador_voz, daemon=True).start()
 
 
 def falar(texto):
@@ -492,6 +559,57 @@ def falar(texto):
         return {"ok": False, "erro": "texto vazio"}
     _fila_voz.put(texto)
     return {"ok": True, "enfileirou": texto, "na_fila": _fila_voz.qsize()}
+
+
+_proc_voz = None
+
+
+def _garantir_proc_voz():
+    global _proc_voz
+    if _proc_voz is not None and _proc_voz.poll() is None:
+        return _proc_voz
+    script_local = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "voz_local.py")
+    _proc_voz = subprocess.Popen(
+        ["pyw", "-3.11", script_local, "--servidor"],
+        shell=False, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+        creationflags=SEM_JANELA)
+    pronto = ""
+    for _ in range(20):  # ignorar ruido de arranque das libs
+        pronto = _proc_voz.stdout.readline().strip()
+        if pronto == "PRONTO" or not pronto:
+            break
+    if pronto != "PRONTO":
+        _proc_voz.kill()
+        _proc_voz = None
+        raise RuntimeError(f"voz_local nao arrancou: {pronto!r}")
+    return _proc_voz
+
+
+def _falar_kokoro_persistente(texto):
+    global _proc_voz
+    for tentativa in (1, 2):  # 2a tentativa = respawn se o processo morreu
+        _garantir_proc_voz()
+        try:
+            _proc_voz.stdin.write(texto.replace("\n", " ") + "\n")
+            _proc_voz.stdin.flush()
+            resposta = _proc_voz.stdout.readline().strip()
+        except (OSError, ValueError):
+            resposta = ""
+        if resposta == "OK":
+            return
+        # processo morto/erro: deitar fora e tentar uma vez com um novo
+        try:
+            _proc_voz.kill()
+        except Exception:
+            pass
+        _proc_voz = None
+        if tentativa == 2:
+            raise RuntimeError(f"voz_local respondeu: {resposta!r}")
+
+
+_threading.Thread(target=_trabalhador_voz, daemon=True).start()
 
 
 def _falar_sync(texto):
@@ -510,16 +628,10 @@ def _falar_sync(texto):
         caminho_modelo = os.path.join(pasta_modelo, "kokoro-v1.0.onnx")
         caminho_vozes = os.path.join(pasta_modelo, "voices-v1.0.bin")
         if os.path.exists(caminho_modelo) and os.path.exists(caminho_vozes):
-            # onnxruntime nao tem wheel p/ Python 3.15: corre em 3.11
-            script_local = os.path.join(
-                os.path.dirname(os.path.abspath(__file__)), "voz_local.py")
-            resultado = subprocess.run(
-                ["pyw", "-3.11", script_local, texto],
-                shell=False, capture_output=True, text=True, timeout=180,
-                creationflags=SEM_JANELA)
-            if resultado.returncode != 0:
-                raise RuntimeError(
-                    (resultado.stderr or resultado.stdout).strip()[-300:])
+            # onnxruntime nao tem wheel p/ Python 3.15: corre em 3.11.
+            # Processo persistente: o modelo Kokoro carrega uma vez,
+            # nao em cada frase (era o maior atraso da resposta falada).
+            _falar_kokoro_persistente(texto)
             _voz_estado["ultimo_motor"] = "kokoro-onnx/pm_alex"
             return {"ok": True, "falou": texto, "motor": "kokoro-onnx/pm_alex"}
     except Exception as e:
@@ -600,7 +712,9 @@ def _falar_sync(texto):
 # "pc" (ou chaves soltas no topo). Valores iniciais estimados das capturas
 # do utilizador (app maximizada 2560x1440, botao junto a caixa de mensagem).
 _CHAMADA_PADRAO = {"chamada_x": 0.585, "chamada_y": 0.925,
-                   "chamada_espera": 2.5}
+                   "chamada_espera": 2.5,
+                   # caixa "Mensagem" do painel Muse (Edge/Chrome, 2026-12-27)
+                   "olhar_x": 0.887, "olhar_y": 0.91}
 _ultima_chamada = 0.0
 
 
@@ -637,7 +751,8 @@ def _janela_muse():
         buf = ctypes.create_unicode_buffer(n + 1)
         u.GetWindowTextW(hwnd, buf, n + 1)
         titulo = buf.value.lower()
-        if "muse" in titulo or "jarvis" in titulo:
+        if ("muse" in titulo or titulo.strip() == "jarvis") and \
+                "explorador" not in titulo:
             achados.append(hwnd)
         return True
 
@@ -668,7 +783,16 @@ def _trazer_muse_a_frente(espera):
     u.ShowWindow(hwnd, 9)
     u.ShowWindow(hwnd, 3)
     u.SetForegroundWindow(hwnd)
-    time.sleep(max(0.5, espera))
+    # Espera por elemento/estado, nao sleep fixo (2026-12-28): poll
+    # ate a janela Muse ser mesmo a da frente; teto = espera pedida.
+    # Se o Windows recusar o foco, sai pelo teto como antes.
+    limite = time.time() + max(0.5, espera)
+    while time.time() < limite:
+        if u.GetForegroundWindow() == hwnd:
+            time.sleep(0.15)  # assentar o redesenho antes de clicar
+            break
+        u.SetForegroundWindow(hwnd)
+        time.sleep(0.1)
     return True, via
 
 
@@ -707,12 +831,241 @@ def chamada_jarvis():
                      "chamada_x/chamada_y no config.json do agente"}
 
 
+# --- Olhar para o ecra (tipo Osmodive/Skydive, so a pedido) -----------------
+# Captura UMA vez quando o utilizador pede por voz, guarda em
+# Pictures\JarvisEcra, copia a imagem para a area de transferencia, traz o
+# Muse a frente, clica na caixa de mensagem, cola imagem + pergunta e
+# envia. Nunca captura em continuo. Se a entrega falhar, a imagem fica
+# guardada e na area de transferencia para colar a mao (Ctrl+V).
+
+def _titulo_janela_frente():
+    import ctypes
+    u = ctypes.windll.user32
+    hwnd = u.GetForegroundWindow()
+    n = u.GetWindowTextLengthW(hwnd)
+    if n <= 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(n + 1)
+    u.GetWindowTextW(hwnd, buf, n + 1)
+    return buf.value
+
+
+def _copiar_imagem_clipboard(caminho):
+    script = ("Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
+              "$img = [System.Drawing.Image]::FromFile($env:MUSE_IMG); "
+              "[System.Windows.Forms.Clipboard]::SetImage($img); $img.Dispose()")
+    ambiente = dict(os.environ, MUSE_IMG=caminho)
+    r = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", script],
+                       shell=False, env=ambiente, capture_output=True,
+                       text=True, timeout=20, creationflags=SEM_JANELA)
+    return r.returncode == 0
+
+
+def olhar_ecra(pergunta="", enviar=True):
+    jpeg, *_ = captura_ecra(1600, 75)
+    pasta = os.path.join(os.path.expanduser("~"), "Pictures", "JarvisEcra")
+    os.makedirs(pasta, exist_ok=True)
+    nome = time.strftime("ecra-%Y%m%d-%H%M%S.jpg")
+    caminho = os.path.join(pasta, nome)
+    with open(caminho, "wb") as f:
+        f.write(jpeg)
+    # manter so as ultimas 20 capturas
+    try:
+        antigas = sorted((os.path.join(pasta, x) for x in os.listdir(pasta)
+                          if x.startswith("ecra-")), key=os.path.getmtime)
+        for velha in antigas[:-20]:
+            os.remove(velha)
+    except OSError:
+        pass
+    if not _copiar_imagem_clipboard(caminho):
+        return {"ok": False, "ficheiro": caminho,
+                "erro": "captura guardada mas nao consegui copiar para a "
+                        "area de transferencia"}
+    # Trazer o Muse a frente. Se o browser com o painel Muse ja estiver
+    # a frente, nao mexer (a captura ja foi feita antes disto).
+    titulo = _titulo_janela_frente().lower()
+    # So confiar sem mexer se for mesmo o browser com o painel Muse.
+    # (Um titulo com "jarvis" pode ser o Explorador na pasta jarvis-voz!)
+    if not any(p in titulo for p in ("edge", "chrome")):
+        ok, via = _trazer_muse_a_frente(1.5)
+        if not ok:
+            return {"ok": False, "ficheiro": caminho, "na_clipboard": True,
+                    "erro": f"captura pronta a colar (Ctrl+V), mas {via}"}
+        titulo = _titulo_janela_frente().lower()
+        if not any(p in titulo for p in ("muse", "edge", "chrome")) or \
+                "explorador" in titulo:
+            return {"ok": False, "ficheiro": caminho, "na_clipboard": True,
+                    "erro": "captura pronta a colar (Ctrl+V); nao confirmei "
+                            "a janela do Muse a frente, nao colei"}
+    cfg = _config_pc()
+    try:
+        fx = min(0.99, max(0.01, float(cfg["olhar_x"])))
+        fy = min(0.99, max(0.01, float(cfg["olhar_y"])))
+    except (TypeError, ValueError):
+        fx, fy = 0.887, 0.91
+    largura, altura = tamanho_ecra()
+    clicar(int(largura * fx), int(altura * fy))
+    time.sleep(0.25)
+    # Espera por mudanca visivel apos colar (miniatura 64x36, como no
+    # olhar continuo) em vez de sleep fixo de 1 s: sai assim que a
+    # imagem aparece na caixa; teto 1,5 s se nada mudar (cola na mesma
+    # e o texto segue, comportamento anterior).
+    try:
+        antes = _miniatura(captura_ecra(320, 50)[0])
+    except Exception:
+        antes = None
+    premir_teclas("ctrl+v")
+    if antes:
+        limite = time.time() + 1.5
+        while time.time() < limite:
+            time.sleep(0.15)
+            try:
+                if _diferenca(antes, _miniatura(
+                        captura_ecra(320, 50)[0])) > 0.5:
+                    break
+            except Exception:
+                break
+    else:
+        time.sleep(1.0)
+    texto = (pergunta or "").strip() or "O que e isto? Ajuda-me com o que esta no ecra."
+    escrever_texto(" " + texto[:300])
+    time.sleep(0.25)
+    enviado = False
+    if enviar:
+        premir_teclas("enter")
+        enviado = True
+    return {"ok": True, "ficheiro": caminho, "enviado": enviado,
+            "pergunta": texto,
+            "aviso": "coordenadas frageis: se nao colou na caixa certa, "
+                     "calibra olhar_x/olhar_y no config.json do agente"}
+
+
+
+# --- Olhar continuo (opt-in, tipo Skydive mas honesto) ----------------------
+# So ligado por comando explicito do utilizador ("olha continuo"); NUNCA no
+# arranque. Tira uma captura cada N segundos (omissao 8, 3..60), compara
+# com a anterior (diferenca media em miniatura 64x36) e guarda so as
+# ultimas 5 imagens em Pictures\JarvisEcra\continuo + ultima em memoria.
+# Nao e video nem visao em tempo real: o Muse le a ultima captura/mudanca
+# quando o utilizador pergunta. Auto-desliga ao fim de 30 min (configuravel
+# ate 120) para nunca ficar esquecido ligado. Pre-filtro local com modelo
+# de visao (Ollama/RTX) avaliado e descartado por agora: ocuparia VRAM
+# (Whisper ja usa 2-3 GB dos 8) e latencia por captura sem ganho claro
+# face a diferenca de imagem simples para detetar mudanca.
+_olhar = {"ativo": False, "intervalo": 8, "desde": None, "ate": None,
+          "capturas": 0, "mudancas": 0, "ultima_mudanca": None,
+          "ultima_diferenca": None, "ultimo_erro": None}
+_olhar_lock = threading.Lock()
+_olhar_parar = threading.Event()
+_olhar_thread = None
+_olhar_ultima_jpeg = None
+_olhar_miniatura = None
+
+
+def _miniatura(jpeg):
+    import io
+    from PIL import Image
+    img = Image.open(io.BytesIO(jpeg)).convert("L").resize((64, 36))
+    return list(img.getdata())
+
+
+def _diferenca(a, b):
+    if not a or not b or len(a) != len(b):
+        return 100.0
+    return sum(abs(x - y) for x, y in zip(a, b)) / len(a) / 255.0 * 100.0
+
+
+def _olhar_loop():
+    global _olhar_ultima_jpeg, _olhar_miniatura
+    pasta = os.path.join(os.path.expanduser("~"), "Pictures",
+                         "JarvisEcra", "continuo")
+    os.makedirs(pasta, exist_ok=True)
+    while not _olhar_parar.is_set():
+        with _olhar_lock:
+            if _olhar["ate"] and time.time() > _olhar["ate"]:
+                _olhar["ativo"] = False
+                break
+            intervalo = _olhar["intervalo"]
+        try:
+            jpeg, *_ = captura_ecra(1280, 70)
+            mini = _miniatura(jpeg)
+            dif = _diferenca(_olhar_miniatura, mini)
+            mudou = dif >= 2.0  # % media; relogio/cursor nao disparam
+            caminho = os.path.join(
+                pasta, time.strftime("continuo-%Y%m%d-%H%M%S.jpg"))
+            with open(caminho, "wb") as f:
+                f.write(jpeg)
+            antigas = sorted((os.path.join(pasta, x)
+                              for x in os.listdir(pasta)
+                              if x.startswith("continuo-")),
+                             key=os.path.getmtime)
+            for velha in antigas[:-5]:
+                os.remove(velha)
+            with _olhar_lock:
+                _olhar_ultima_jpeg = jpeg
+                _olhar_miniatura = mini
+                _olhar["capturas"] += 1
+                _olhar["ultima_diferenca"] = round(dif, 2)
+                _olhar["ultimo_erro"] = None
+                if mudou:
+                    _olhar["mudancas"] += 1
+                    _olhar["ultima_mudanca"] = time.strftime(
+                        "%Y-%m-%d %H:%M:%S")
+        except Exception as e:  # nunca derrubar o agente
+            with _olhar_lock:
+                _olhar["ultimo_erro"] = str(e)[:200]
+        _olhar_parar.wait(intervalo)
+
+
+def olhar_continuo(acao="estado", intervalo=8, minutos=30):
+    global _olhar_thread
+    acao = (acao or "estado").lower()
+    if acao in ("ligar", "iniciar", "comecar", "on"):
+        intervalo = max(3, min(int(intervalo or 8), 60))
+        minutos = max(1, min(int(minutos or 30), 120))
+        with _olhar_lock:
+            if _olhar["ativo"]:
+                return {"ok": True, "ja_estava": True, **_olhar_estado()}
+            _olhar.update(ativo=True, intervalo=intervalo,
+                          desde=time.strftime("%Y-%m-%d %H:%M:%S"),
+                          ate=time.time() + minutos * 60,
+                          capturas=0, mudancas=0, ultima_mudanca=None,
+                          ultimo_erro=None)
+        _olhar_parar.clear()
+        _olhar_thread = threading.Thread(target=_olhar_loop, daemon=True,
+                                         name="olhar-continuo")
+        _olhar_thread.start()
+        return {"ok": True, "ligado": True, **_olhar_estado()}
+    if acao in ("desligar", "parar", "off"):
+        _olhar_parar.set()
+        with _olhar_lock:
+            _olhar["ativo"] = False
+        return {"ok": True, "desligado": True, **_olhar_estado()}
+    return {"ok": True, **_olhar_estado()}
+
+
+def _olhar_estado():
+    with _olhar_lock:
+        e = dict(_olhar)
+    if e.get("ate"):
+        e["restam_seg"] = max(0, int(e["ate"] - time.time()))
+        del e["ate"]
+    e["tem_ultima"] = _olhar_ultima_jpeg is not None
+    return e
+
+
+def olhar_continuo_ultima():
+    """(jpeg, estado) da captura mais recente, ou (None, estado)."""
+    return _olhar_ultima_jpeg, _olhar_estado()
+
+
 def estado_pc():
     return {"ok": True, "pc": socket.gethostname(),
             "utilizador": os.environ.get("USERNAME"),
             "sistema": platform.platform(), "versao_modulo": VERSAO_PC,
             "voz": dict(_voz_estado), "capacidades": CAPACIDADES,
-            "programas": sorted(set(PROGRAMAS)), "pastas": sorted(set(PASTAS))}
+            "programas": sorted(set(PROGRAMAS)), "pastas": sorted(set(PASTAS)),
+            "olhar_continuo": _olhar_estado()}
 
 def desligar_pc(segundos=30, reiniciar=False):
     segundos = max(5, min(int(segundos), 600))

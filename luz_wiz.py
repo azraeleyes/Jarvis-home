@@ -100,6 +100,7 @@ def descobrir(timeout=3.0):
                 "params": {"phoneMac": "AAAAAAAAAAAA", "register": False,
                            "phoneIp": meu_ip, "id": "1"}}
     encontradas = []
+    mac_alvo = (_config_geral().get("mac") or "").replace(":", "").lower()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     sock.settimeout(0.5)
@@ -124,6 +125,11 @@ def descobrir(timeout=3.0):
             mac = (resposta.get("result") or {}).get("mac")
             if endereco[0] not in [e["ip"] for e in encontradas]:
                 encontradas.append({"ip": endereco[0], "mac": mac})
+            # achou a lampada conhecida: nao esperar a janela inteira
+            if mac_alvo and (mac or "").lower() == mac_alvo:
+                break
+            if not mac_alvo and encontradas:
+                fim = min(fim, time.time() + 0.4)
     finally:
         sock.close()
     if encontradas:
@@ -137,20 +143,25 @@ def descobrir(timeout=3.0):
 
 
 def _garantir_ip():
+    """Devolve (ip, resposta_getPilot_ou_None) para nao sondar 2x."""
     ip = _ip_guardado()
-    if ip and _enviar(ip, {"method": "getPilot", "params": {}}, timeout=1.5):
-        return ip
-    encontradas = descobrir()
-    return encontradas[0]["ip"] if encontradas else None
+    if ip:
+        resposta = _enviar(ip, {"method": "getPilot", "params": {}},
+                           timeout=0.7)
+        if resposta:
+            return ip, resposta
+    encontradas = descobrir(timeout=1.5)
+    return (encontradas[0]["ip"], None) if encontradas else (None, None)
 
 
 def estado():
     with _lock:
-        ip = _garantir_ip()
+        ip, resposta = _garantir_ip()
         if not ip:
             return {"ok": False, "erro": "lampada WiZ nao encontrada na rede "
                     "(confirma que esta ligada no interruptor e no Wi-Fi)"}
-        resposta = _enviar(ip, {"method": "getPilot", "params": {}})
+        if not resposta:
+            resposta = _enviar(ip, {"method": "getPilot", "params": {}})
         if not resposta or "result" not in resposta:
             return {"ok": False, "ip": ip, "erro": "sem resposta da lampada"}
         r = resposta["result"]
@@ -163,7 +174,7 @@ def estado():
 def definir(params):
     """params WiZ setPilot ja validados pelo router."""
     with _lock:
-        ip = _garantir_ip()
+        ip, _probe = _garantir_ip()
         if not ip:
             return {"ok": False, "erro": "lampada WiZ nao encontrada na rede"}
         resposta = _enviar(ip, {"method": "setPilot", "params": params})

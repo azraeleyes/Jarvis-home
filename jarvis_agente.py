@@ -19,8 +19,15 @@ Rotas:
   /robo/base /robo/localizar /robo/succao /robo/humidade /robo/divisoes
   /luz/estado /luz/descobrir /luz/ligar /luz/desligar /luz/definir
   /tomada/estado /tomada/ligar /tomada/desligar
-  /ps5/estado /ps5/descobrir /ps5/ligar   acordar a PS5 do repouso
+  /ps5/estado /ps5/descobrir /ps5/ligar /ps5/desligar
+                      acordar / meter a PS5 em repouso
                       (exige user-credential no config; ver LEIAME)
+  /ps5/botao?nome=ps  botao PS (go-home ctrl); outros botoes nao dao
+  /ps5/jogos /ps5/jogos/registar?nome=&title_id= /ps5/jogos/remover?nome=
+  /ps5/abrir?nome=    resolve registo; abrir nao e suportado na PS5
+  /ps5/transicoes     ligou/repouso registados (sem notificacoes)
+  /golo               pisca luz WC + aquario e repoe estado anterior
+                      (?vezes=5&intervalo_ms=450&luz=1&aquario=1)
 """
 import json
 import os
@@ -28,6 +35,7 @@ import sys
 import threading
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
@@ -41,7 +49,8 @@ INICIO = time.time()
 SUBS = {}
 for _nome, _modulo in (("pc", "pc_modulo"), ("tv", "tv_modulo"),
                        ("robo", "robo_modulo"), ("luz", "luz_wiz"),
-                       ("tomada", "tomada_ewelink"), ("ps5", "ps5_modulo")):
+                       ("tomada", "tomada_ewelink"), ("ps5", "ps5_modulo"),
+                       ("golo", "golo_modulo")):
     try:
         SUBS[_nome] = __import__(_modulo)
     except Exception as _ex:  # nunca impedir o arranque
@@ -73,53 +82,63 @@ def _seguro(funcao, *args, **kwargs):
         return {"ok": False, "erro": f"{type(ex).__name__}: {ex}"}
 
 
-def estado_geral(rapido=False):
-    subs = {}
-    pc = SUBS.get("pc")
-    subs["pc"] = _seguro(pc.estado_pc) if pc else {"ok": False, "erro": "modulo pc indisponivel"}
-    tv = SUBS.get("tv")
-    subs["tv"] = _seguro(tv.estado_todas) if tv else {"ok": False, "erro": "modulo tv indisponivel"}
+def _estado_robo(rapido=False):
     robo = SUBS.get("robo")
-    if robo:
-        cfg = robo.ler_config()
-        info = {"ok": True, "versao_modulo": robo.VERSAO_ROBO,
-                "dependencias_em_falta": robo.deps_estado(),
-                "config_preenchida": bool(cfg.get("email") and cfg.get("password")
-                                          and "O_TEU" not in str(cfg.get("email"))),
-                "ligado_cloud": robo.ROBO.proto is not None,
-                "ultimo_erro": robo.ROBO.erro,
-                "divisoes_mapa": ([d["nome"] for d in robo.ROBO._cache_divisoes[1]["divisoes"]]
-                                  if robo.ROBO._cache_divisoes else None)}
-        if not rapido and info["config_preenchida"]:
-            if robo.ROBO.garantir():
-                try:
-                    info["robo"] = robo.ROBO.propriedades()
-                    info["modelo"] = (robo.ROBO.info or {}).get("model")
-                except Exception as ex:
-                    info["robo_erro"] = f"{type(ex).__name__}: {ex}"
-            else:
-                info["robo_erro"] = robo.ROBO.erro
-        subs["robo"] = info
-    else:
-        subs["robo"] = {"ok": False, "erro": "modulo robo indisponivel"}
-    luz = SUBS.get("luz")
-    subs["luz"] = (_seguro(luz.estado) if luz and not rapido else
-                   {"ok": bool(luz), "versao_modulo": getattr(luz, "VERSAO_LUZ", None)})
-    tomada = SUBS.get("tomada")
+    if not robo:
+        return {"ok": False, "erro": "modulo robo indisponivel"}
+    cfg = robo.ler_config()
+    info = {"ok": True, "versao_modulo": robo.VERSAO_ROBO,
+            "dependencias_em_falta": robo.deps_estado(),
+            "config_preenchida": bool(cfg.get("email") and cfg.get("password")
+                                      and "O_TEU" not in str(cfg.get("email"))),
+            "ligado_cloud": robo.ROBO.proto is not None,
+            "ultimo_erro": robo.ROBO.erro,
+            "divisoes_mapa": ([d["nome"] for d in robo.ROBO._cache_divisoes[1]["divisoes"]]
+                              if robo.ROBO._cache_divisoes else None)}
+    if not rapido and info["config_preenchida"]:
+        if robo.ROBO.garantir():
+            try:
+                info["robo"] = robo.ROBO.propriedades()
+                info["modelo"] = (robo.ROBO.info or {}).get("model")
+            except Exception as ex:
+                info["robo_erro"] = f"{type(ex).__name__}: {ex}"
+        else:
+            info["robo_erro"] = robo.ROBO.erro
+    return info
+
+
+def estado_geral(rapido=False):
+    # Subsistemas independentes sondados em paralelo: antes era em serie
+    # e /estado custava a soma de todos (medido 11 s em 2026-12-27).
+    tarefas = {}
+    pc, tv, luz = SUBS.get("pc"), SUBS.get("tv"), SUBS.get("luz")
+    tomada, ps5 = SUBS.get("tomada"), SUBS.get("ps5")
+    tarefas["pc"] = (lambda: _seguro(pc.estado_pc)) if pc else \
+        (lambda: {"ok": False, "erro": "modulo pc indisponivel"})
+    tarefas["tv"] = (lambda: _seguro(tv.estado_todas)) if tv else \
+        (lambda: {"ok": False, "erro": "modulo tv indisponivel"})
+    tarefas["robo"] = lambda: _seguro(_estado_robo, rapido)
+    tarefas["luz"] = (lambda: _seguro(luz.estado)) if luz and not rapido else \
+        (lambda: {"ok": bool(luz),
+                  "versao_modulo": getattr(luz, "VERSAO_LUZ", None)})
     if tomada:
-        subs["tomada"] = (_seguro(tomada.estado) if not rapido else
-                          {"ok": True, "configurada": tomada.configurada(),
-                           "versao_modulo": tomada.VERSAO_TOMADA})
+        tarefas["tomada"] = (lambda: _seguro(tomada.estado)) if not rapido else \
+            (lambda: {"ok": True, "configurada": tomada.configurada(),
+                      "versao_modulo": tomada.VERSAO_TOMADA})
     else:
-        subs["tomada"] = {"ok": False, "erro": "modulo tomada indisponivel"}
-    ps5 = SUBS.get("ps5")
+        tarefas["tomada"] = lambda: {"ok": False,
+                                     "erro": "modulo tomada indisponivel"}
     if ps5:
-        # descoberta e broadcast UDP (~2,5s): no modo rapido so o resumo
-        subs["ps5"] = (_seguro(ps5.estado) if not rapido else
-                       {"ok": True, "configurada": ps5.configurada(),
-                        "versao_modulo": ps5.VERSAO_PS5})
+        # descoberta e broadcast UDP: no modo rapido so o resumo
+        tarefas["ps5"] = (lambda: _seguro(ps5.estado)) if not rapido else \
+            (lambda: {"ok": True, "configurada": ps5.configurada(),
+                      "versao_modulo": ps5.VERSAO_PS5})
     else:
-        subs["ps5"] = {"ok": False, "erro": "modulo ps5 indisponivel"}
+        tarefas["ps5"] = lambda: {"ok": False,
+                                  "erro": "modulo ps5 indisponivel"}
+    with ThreadPoolExecutor(max_workers=len(tarefas)) as ex:
+        futuros = {nome: ex.submit(fn) for nome, fn in tarefas.items()}
+        subs = {nome: f.result() for nome, f in futuros.items()}
     return {"ok": True, "agente": "jarvis-casa", "versao": VERSAO,
             "python": sys.version.split()[0],
             "ativo_ha_segundos": int(time.time() - INICIO),
@@ -218,6 +237,25 @@ class Handler(BaseHTTPRequestHandler):
                               200 if texto else 400)
         if rota == "/pc/chamada_jarvis":
             return self._json(_seguro(pc.chamada_jarvis))
+        if rota == "/pc/olhar_ecra":
+            pergunta = unquote(q.get("pergunta") or "")
+            enviar = (q.get("enviar") or "1") not in ("0", "nao", "false")
+            return self._json(_seguro(lambda: pc.olhar_ecra(pergunta, enviar)))
+        if rota == "/pc/olhar_continuo":
+            return self._json(_seguro(lambda: pc.olhar_continuo(
+                q.get("acao") or "estado",
+                int(q.get("intervalo", 8)), int(q.get("minutos", 30)))))
+        if rota == "/pc/olhar_continuo/ultima":
+            jpeg, estado = pc.olhar_continuo_ultima()
+            if not jpeg:
+                return self._json({"ok": False,
+                                   "erro": "sem captura; liga o olhar "
+                                           "continuo primeiro",
+                                   **estado}, 404)
+            return self._jpeg(jpeg, {
+                "X-Olhar-Ativo": str(estado["ativo"]).lower(),
+                "X-Olhar-Mudancas": str(estado["mudancas"]),
+                "X-Olhar-Ultima-Mudanca": estado["ultima_mudanca"] or ""})
         if rota == "/pc/falar":
             texto = unquote(q.get("texto") or "")
             return self._json(pc.falar(texto) if texto else
@@ -229,15 +267,16 @@ class Handler(BaseHTTPRequestHandler):
         tv = SUBS.get("tv")
         if not tv:
             return self._json({"ok": False, "erro": "modulo tv indisponivel"}, 503)
+        cfg_total = tv.carregar_config()
+        cfg = tv.cfg_tv(cfg_total, q.get("tv") or "sala")
+        # Leituras sem lock: um volume/ligar demorado nao bloqueia o estado
+        if rota in ("/tv", "/tv/estado"):
+            if q.get("tv"):
+                return self._json(tv.estado_tv(cfg))
+            return self._json(tv.estado_todas())
+        if rota == "/tv/descobrir":
+            return self._json(tv.descobrir())
         with _lock_tv:
-            cfg_total = tv.carregar_config()
-            cfg = tv.cfg_tv(cfg_total, q.get("tv") or "sala")
-            if rota in ("/tv", "/tv/estado"):
-                if q.get("tv"):
-                    return self._json(tv.estado_tv(cfg))
-                return self._json(tv.estado_todas())
-            if rota == "/tv/descobrir":
-                return self._json(tv.descobrir())
             if rota == "/tv/ligar":
                 return self._json(tv.ligar_tv(cfg, cfg_total))
             if rota == "/tv/desligar":
@@ -272,8 +311,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "erro": "modulo robo indisponivel"}, 503)
         ROBO = robo.ROBO
         if rota in ("/robo", "/robo/estado"):
-            return self._json(estado_geral(rapido=q.get("rapido") == "1")
-                              ["subsistemas"]["robo"])
+            return self._json(_estado_robo(rapido=q.get("rapido") == "1"))
         if rota in ("/robo/divisoes", "/robo/mapa"):
             if q.get("config") == "1":
                 cfg = robo.divisoes_config()
@@ -446,7 +484,40 @@ class Handler(BaseHTTPRequestHandler):
                                "consolas": encontradas})
         if rota == "/ps5/ligar":
             return self._json(_seguro(ps5.ligar))
+        if rota == "/ps5/desligar":
+            return self._json(_seguro(ps5.desligar))
+        if rota == "/ps5/botao":
+            return self._json(_seguro(lambda: ps5.botao(q.get("nome"))))
+        if rota == "/ps5/jogos":
+            return self._json(_seguro(ps5.jogos))
+        if rota == "/ps5/jogos/registar":
+            return self._json(_seguro(lambda: ps5.registar_jogo(
+                q.get("nome"), q.get("title_id"))))
+        if rota == "/ps5/jogos/remover":
+            return self._json(_seguro(
+                lambda: ps5.remover_jogo(q.get("nome"))))
+        if rota == "/ps5/abrir":
+            return self._json(_seguro(lambda: ps5.abrir(q.get("nome"))))
+        if rota == "/ps5/transicoes":
+            return self._json(_seguro(ps5.transicoes))
         return self._json({"ok": False, "erro": "rota ps5 desconhecida"}, 404)
+
+    def _golo(self, rota, q):
+        golo = SUBS.get("golo")
+        if not golo:
+            return self._json({"ok": False, "erro": "modulo golo indisponivel"}, 503)
+        def _bool(nome, omissao=True):
+            v = q.get(nome)
+            return omissao if v is None else v not in ("0", "nao", "false")
+        try:
+            vezes = int(q.get("vezes", 5))
+            intervalo = float(q.get("intervalo_ms", 450)) / 1000
+        except (TypeError, ValueError):
+            return self._json({"ok": False, "erro": "vezes/intervalo_ms invalidos"}, 400)
+        return self._json(_seguro(lambda: golo.efeito(
+            luz=SUBS.get("luz"), tomada=SUBS.get("tomada"), vezes=vezes,
+            intervalo=intervalo, usar_luz=_bool("luz"),
+            usar_aquario=_bool("aquario"))))
 
     def do_GET(self):
         u = urlparse(self.path)
@@ -470,6 +541,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._tomada(rota, q)
             if rota == "/ps5" or rota.startswith("/ps5/"):
                 return self._ps5(rota, q)
+            if rota == "/golo":
+                return self._golo(rota, q)
             return self._json({"ok": False, "erro": "rota desconhecida",
                                "rotas": ["/estado", "/pc/...", "/tv/...",
                                          "/robo/...", "/luz/...",
