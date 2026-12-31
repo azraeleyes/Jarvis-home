@@ -17,11 +17,12 @@ from urllib.parse import urlparse, parse_qs, unquote
 SEM_JANELA = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 INICIO = time.time()
-VERSAO_PC = "2.9-esperas-elemento (modulo pc)"
+VERSAO_PC = "3.2-monitor-hibernar (modulo pc)"
 CAPACIDADES = ["abrir", "listar", "volume", "desligar_pc", "reiniciar_pc",
+               "monitor_hibernar",
                "ecra", "clicar", "mover", "rolar", "tecla", "escrever",
                "camara", "falar", "chamada_jarvis", "olhar_ecra",
-               "olhar_continuo"]
+               "olhar_continuo", "pausa_input_fisico"]
 
 # Programas conhecidos: nome amigavel -> executavel/comando
 PROGRAMAS = {
@@ -353,10 +354,29 @@ def captura_ecra(largura_max=1280, qualidade=70):
             imagem.size[0], imagem.size[1])
 
 
-# Takeover pelo rato (roubado a DeskDive/Freefall, 2026-12-28):
-# durante uma sequencia automatica, se o cursor aparecer longe da
-# ultima posicao que NOS pusemos, foi o utilizador a mexer: parar.
+# Pausa por input fisico (ideia roubada ao DeskDive, adaptada
+# 2026-12-29; takeover de cursor ja vinha de 2026-12-28 mas nunca era
+# ativado e ignorava o teclado). Regra: se o Carlos mexer no rato ou
+# teclado DURANTE uma automacao (ou nos 3 s seguintes, entre passos de
+# uma sequencia feita por varias chamadas), a automacao para e fica em
+# pausa 5 s: sequencias abortam a meio e passos seguintes sao recusados
+# com erro "pausa_input_fisico" (forcar=1 passa por cima, a pedido
+# explicito). Input fisico fora de automacao nunca bloqueia nada: o
+# primeiro comando a seguir a ele executa na mesma. Nunca bloqueia o
+# Carlos: os hooks so observam (CallNextHookEx sempre), nao consomem
+# eventos, e falham abertos (sem hook, resta o desvio do cursor).
+# Detecao: hooks WH_MOUSE_LL/WH_KEYBOARD_LL distinguem input fisico de
+# input injetado por nos (flags LLMHF_INJECTED/LLKHF_INJECTED), por
+# isso os nossos cliques/teclas nunca disparam a pausa.
+_JANELA_AUTOMACAO_SEG = 3.0   # apos cada passo, ainda conta como sequencia
+_PAUSA_INPUT_SEG = 5.0        # tempo de pausa apos takeover
+_TOLERANCIA_RATO_PX = 60      # mover menos que isto nao conta (tremor)
 _ULTIMA_POS_AUTO = {"pos": None, "quando": 0.0}
+_INPUT = {"em_automacao": 0, "janela_ate": 0.0, "pausa_ate": 0.0,
+          "ultimo_fisico": 0.0, "ultimo_tipo": None, "baseline_rato": None,
+          "hook_ativo": False, "hook_erro": None, "hook_arrancado": False}
+_INPUT_LOCK = threading.RLock()  # _erro_pausa le estado dentro do lock
+_HOOK_REFS = []  # callbacks/hooks vivos (evitar GC no Windows)
 
 def posicao_rato():
     import ctypes
@@ -366,8 +386,8 @@ def posicao_rato():
     ctypes.windll.user32.GetCursorPos(ctypes.byref(p))
     return (p.x, p.y)
 
-def _takeover_detetado(tolerancia=60, janela_seg=10.0):
-    """Puro-ish: compara cursor atual com a ultima posicao automatica."""
+def _takeover_detetado(tolerancia=_TOLERANCIA_RATO_PX, janela_seg=10.0):
+    """Fallback sem hook: cursor longe da ultima posicao automatica."""
     pos, quando = _ULTIMA_POS_AUTO["pos"], _ULTIMA_POS_AUTO["quando"]
     if pos is None or time.time() - quando > janela_seg:
         return False
@@ -379,44 +399,254 @@ def _takeover_detetado(tolerancia=60, janela_seg=10.0):
 
 def _registar_pos_auto(x, y):
     _ULTIMA_POS_AUTO.update(pos=(int(x), int(y)), quando=time.time())
+    with _INPUT_LOCK:
+        _INPUT["baseline_rato"] = (int(x), int(y))
+
+def registar_input_fisico(tipo, x=None, y=None, agora=None):
+    """Regista input fisico; True se pos a automacao em pausa.
+
+    Puro/testavel: `agora` injetavel. So pausa se houver automacao a
+    decorrer ou janela de sequencia aberta. Movimento de rato pequeno
+    (<= tolerancia face a ultima posicao automatica/baseline) ignora.
+    """
+    agora = time.time() if agora is None else agora
+    with _INPUT_LOCK:
+        _INPUT["ultimo_fisico"] = agora
+        _INPUT["ultimo_tipo"] = tipo
+        if _INPUT["em_automacao"] <= 0 and agora > _INPUT["janela_ate"]:
+            return False
+        if tipo == "rato_mover" and x is not None and y is not None:
+            ref = _ULTIMA_POS_AUTO["pos"] or _INPUT["baseline_rato"]
+            if ref is not None and abs(x - ref[0]) <= _TOLERANCIA_RATO_PX \
+                    and abs(y - ref[1]) <= _TOLERANCIA_RATO_PX:
+                return False
+        _INPUT["pausa_ate"] = max(_INPUT["pausa_ate"],
+                                 agora + _PAUSA_INPUT_SEG)
+        return True
+
+def _pausa_restante(agora=None):
+    agora = time.time() if agora is None else agora
+    with _INPUT_LOCK:
+        return max(0.0, _INPUT["pausa_ate"] - agora)
+
+def _erro_pausa():
+    restante = _pausa_restante()
+    return {"ok": False, "erro": "pausa_input_fisico: o Carlos mexeu no "
+            "rato/teclado durante a automacao; parei para nao lutar com "
+            "ele", "parado_input_fisico": True,
+            "retoma_em_seg": round(restante, 1),
+            "ultimo_tipo": _INPUT["ultimo_tipo"]}
+
+def _inicio_automacao(forcar=False):
+    """Abre passo de automacao. Devolve (inicio, erro|None)."""
+    _garantir_hook_input()
+    agora = time.time()
+    with _INPUT_LOCK:
+        if _INPUT["pausa_ate"] > agora and not forcar:
+            return agora, _erro_pausa()
+        if forcar:
+            _INPUT["pausa_ate"] = 0.0
+        _INPUT["em_automacao"] += 1
+        _INPUT["janela_ate"] = agora + _JANELA_AUTOMACAO_SEG
+    try:
+        with _INPUT_LOCK:
+            _INPUT["baseline_rato"] = posicao_rato()
+    except Exception:
+        pass
+    return agora, None
+
+def _fim_automacao():
+    with _INPUT_LOCK:
+        _INPUT["em_automacao"] = max(0, _INPUT["em_automacao"] - 1)
+        _INPUT["janela_ate"] = time.time() + _JANELA_AUTOMACAO_SEG
+
+def _deve_parar(inicio):
+    """True se houve input fisico depois do inicio deste passo."""
+    with _INPUT_LOCK:
+        if _INPUT["ultimo_fisico"] > inicio and \
+                _INPUT["pausa_ate"] > time.time():
+            return True
+    return _takeover_detetado()
+
+def estado_input_fisico(acao="estado"):
+    _garantir_hook_input()
+    # Dar um instante a thread do hook para reportar ativo/erro.
+    limite = time.time() + 0.6
+    while not _INPUT["hook_ativo"] and not _INPUT["hook_erro"] \
+            and time.time() < limite:
+        time.sleep(0.05)
+    if acao in ("limpar", "retomar", "clear"):
+        with _INPUT_LOCK:
+            _INPUT["pausa_ate"] = 0.0
+    restante = _pausa_restante()
+    return {"ok": True, "hook_ativo": _INPUT["hook_ativo"],
+            "hook_erro": _INPUT["hook_erro"],
+            "em_pausa": restante > 0, "retoma_em_seg": round(restante, 1),
+            "em_automacao": _INPUT["em_automacao"],
+            "ultimo_tipo": _INPUT["ultimo_tipo"],
+            "janela_seg": _JANELA_AUTOMACAO_SEG,
+            "pausa_seg": _PAUSA_INPUT_SEG}
+
+def _garantir_hook_input():
+    """DESATIVADO 2026-12-29: Carlos perdeu controlo rato/teclado apos
+    deploy dos hooks LL. Nao arrancar hooks ate correcao+teste fisico."""
+    with _INPUT_LOCK:
+        _INPUT["hook_arrancado"] = True
+        _INPUT["hook_ativo"] = False
+        _INPUT["hook_erro"] = "desativado 2026-12-29 (bloqueou rato/teclado)"
+    return
+    """Arranca (uma vez, so Windows) os hooks de observacao. Fail-open."""
+    with _INPUT_LOCK:
+        if _INPUT["hook_arrancado"]:
+            return
+        _INPUT["hook_arrancado"] = True
+    if os.name != "nt":
+        with _INPUT_LOCK:
+            _INPUT["hook_erro"] = "sem hook fora do Windows"
+        return
+    threading.Thread(target=_thread_hook_input, daemon=True,
+                     name="pausa-input-fisico").start()
+
+def _thread_hook_input():
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        k = ctypes.windll.kernel32
+
+        class _MSLL(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long),
+                        ("mouseData", wintypes.DWORD),
+                        ("flags", wintypes.DWORD),
+                        ("time", wintypes.DWORD),
+                        ("dwExtraInfo", ctypes.c_void_p)]
+
+        class _KBDLL(ctypes.Structure):
+            _fields_ = [("vkCode", wintypes.DWORD),
+                        ("scanCode", wintypes.DWORD),
+                        ("flags", wintypes.DWORD),
+                        ("time", wintypes.DWORD),
+                        ("dwExtraInfo", ctypes.c_void_p)]
+
+        proc_tipo = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int,
+                                       wintypes.WPARAM, wintypes.LPARAM)
+        u.CallNextHookEx.restype = ctypes.c_ssize_t
+        u.SetWindowsHookExW.restype = ctypes.c_void_p
+        u.SetWindowsHookExW.argtypes = [ctypes.c_int, proc_tipo,
+                                        wintypes.HINSTANCE,
+                                        wintypes.DWORD]
+
+        def _rato(codigo, wparam, lparam):
+            try:
+                if codigo >= 0:
+                    ev = ctypes.cast(lparam, ctypes.POINTER(_MSLL)).contents
+                    if not ev.flags & 0x03:  # LLMHF_INJECTED(_LOWER_IL)
+                        tipo = {0x0200: "rato_mover", 0x0201: "rato_botao",
+                                0x0204: "rato_botao", 0x0207: "rato_botao",
+                                0x020A: "rato_roda"}.get(wparam)
+                        if tipo:
+                            registar_input_fisico(tipo, ev.x, ev.y)
+            except Exception:
+                pass
+            return u.CallNextHookEx(None, codigo, wparam, lparam)
+
+        def _teclado(codigo, wparam, lparam):
+            try:
+                if codigo >= 0 and wparam in (0x0100, 0x0104):
+                    ev = ctypes.cast(lparam,
+                                     ctypes.POINTER(_KBDLL)).contents
+                    if not ev.flags & 0x30:  # LLKHF_INJECTED(_LOWER_IL)
+                        registar_input_fisico("tecla")
+            except Exception:
+                pass
+            return u.CallNextHookEx(None, codigo, wparam, lparam)
+
+        cb_rato, cb_teclado = proc_tipo(_rato), proc_tipo(_teclado)
+        # Sem restype, o handle vem truncado a int e o hook falha
+        # (provado no PC 2026-12-29).
+        k.GetModuleHandleW.restype = wintypes.HINSTANCE
+        k.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        inst = k.GetModuleHandleW(None)
+        h_rato = u.SetWindowsHookExW(14, cb_rato, inst, 0)    # WH_MOUSE_LL
+        h_teclado = u.SetWindowsHookExW(13, cb_teclado, inst, 0)
+        _HOOK_REFS.extend([cb_rato, cb_teclado, h_rato, h_teclado])
+        with _INPUT_LOCK:
+            _INPUT["hook_ativo"] = bool(h_rato and h_teclado)
+            if not _INPUT["hook_ativo"]:
+                _INPUT["hook_erro"] = ("SetWindowsHookEx falhou "
+                                       f"(rato={bool(h_rato)} "
+                                       f"teclado={bool(h_teclado)}); "
+                                       "fallback: desvio do cursor")
+        if not _INPUT["hook_ativo"]:
+            return
+        msg = wintypes.MSG()
+        while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            u.TranslateMessage(ctypes.byref(msg))
+            u.DispatchMessageW(ctypes.byref(msg))
+    except Exception as e:  # nunca derrubar o agente por causa disto
+        with _INPUT_LOCK:
+            _INPUT["hook_ativo"] = False
+            _INPUT["hook_erro"] = f"{type(e).__name__}: {e}"
 
 
-def mover_rato(x, y):
+def mover_rato(x, y, forcar=False):
     import ctypes
-    ctypes.windll.user32.SetCursorPos(int(x), int(y))
-    return {"ok": True, "rato_em": [int(x), int(y)]}
+    _inicio, erro = _inicio_automacao(forcar)
+    if erro:
+        return erro
+    try:
+        ctypes.windll.user32.SetCursorPos(int(x), int(y))
+        _registar_pos_auto(x, y)
+        return {"ok": True, "rato_em": [int(x), int(y)]}
+    finally:
+        _fim_automacao()
 
 
-def clicar(x, y, botao="esquerdo", vezes=1, verificar_takeover=False):
+def clicar(x, y, botao="esquerdo", vezes=1, verificar_takeover=True,
+           forcar=False):
     import ctypes
-    if verificar_takeover and _takeover_detetado():
-        return {"ok": False, "erro": "takeover: rato mexido pelo "
-                "utilizador, acao automatica parada"}
-    u = ctypes.windll.user32
     eventos = {"esquerdo": (0x0002, 0x0004), "direito": (0x0008, 0x0010),
                "meio": (0x0020, 0x0040)}
     if botao not in eventos:
         return {"ok": False, "erro": "botao: esquerdo, direito ou meio"}
-    baixo, cima = eventos[botao]
-    u.SetCursorPos(int(x), int(y))
-    _registar_pos_auto(x, y)
-    time.sleep(0.05)
-    for _ in range(max(1, min(int(vezes), 3))):
-        u.mouse_event(baixo, 0, 0, 0, 0)
+    inicio, erro = _inicio_automacao(forcar)
+    if erro:
+        return erro
+    try:
+        u = ctypes.windll.user32
+        baixo, cima = eventos[botao]
+        u.SetCursorPos(int(x), int(y))
+        _registar_pos_auto(x, y)
         time.sleep(0.05)
-        u.mouse_event(cima, 0, 0, 0, 0)
-        time.sleep(0.12)
-    return {"ok": True, "clicou": [int(x), int(y)], "botao": botao,
-            "vezes": vezes}
+        feitos = 0
+        for _ in range(max(1, min(int(vezes), 3))):
+            if feitos and verificar_takeover and _deve_parar(inicio):
+                return {**_erro_pausa(), "clicou_parcial": feitos}
+            u.mouse_event(baixo, 0, 0, 0, 0)
+            time.sleep(0.05)
+            u.mouse_event(cima, 0, 0, 0, 0)
+            feitos += 1
+            time.sleep(0.12)
+        return {"ok": True, "clicou": [int(x), int(y)], "botao": botao,
+                "vezes": feitos}
+    finally:
+        _fim_automacao()
 
 
-def rolar(x, y, passos=-3):
+def rolar(x, y, passos=-3, forcar=False):
     import ctypes
-    u = ctypes.windll.user32
-    u.SetCursorPos(int(x), int(y))
-    # MOUSEEVENTF_WHEEL = 0x0800; 120 por passo, positivo = para cima
-    u.mouse_event(0x0800, 0, 0, int(passos) * 120, 0)
-    return {"ok": True, "rolou_passos": int(passos)}
+    _inicio, erro = _inicio_automacao(forcar)
+    if erro:
+        return erro
+    try:
+        u = ctypes.windll.user32
+        u.SetCursorPos(int(x), int(y))
+        _registar_pos_auto(x, y)
+        # MOUSEEVENTF_WHEEL = 0x0800; 120 por passo, positivo = cima
+        u.mouse_event(0x0800, 0, 0, int(passos) * 120, 0)
+        return {"ok": True, "rolou_passos": int(passos)}
+    finally:
+        _fim_automacao()
 
 
 TECLAS = {
@@ -442,10 +672,9 @@ def codigo_tecla(nome):
     return None
 
 
-def premir_teclas(combinacao):
+def premir_teclas(combinacao, forcar=False):
     """Ex.: 'enter', 'ctrl+c', 'alt+tab', 'win+d'."""
     import ctypes
-    u = ctypes.windll.user32
     partes = [p for p in combinacao.lower().split("+") if p.strip()]
     codigos = []
     for parte in partes:
@@ -453,24 +682,45 @@ def premir_teclas(combinacao):
         if codigo is None:
             return {"ok": False, "erro": f"tecla desconhecida: {parte}"}
         codigos.append(codigo)
-    for codigo in codigos:
-        u.keybd_event(codigo, 0, 0, 0)
-        time.sleep(0.03)
-    for codigo in reversed(codigos):
-        u.keybd_event(codigo, 0, 2, 0)
-        time.sleep(0.03)
-    return {"ok": True, "teclas": combinacao}
+    _inicio, erro = _inicio_automacao(forcar)
+    if erro:
+        return erro
+    try:
+        u = ctypes.windll.user32
+        for codigo in codigos:
+            u.keybd_event(codigo, 0, 0, 0)
+            time.sleep(0.03)
+        for codigo in reversed(codigos):
+            u.keybd_event(codigo, 0, 2, 0)
+            time.sleep(0.03)
+        return {"ok": True, "teclas": combinacao}
+    finally:
+        _fim_automacao()
 
 
-def escrever_texto(texto):
-    """Escreve texto tecla a tecla via VkKeyScanW + keybd_event."""
+def escrever_texto(texto, forcar=False):
+    """Escreve tecla a tecla; aborta se o Carlos mexer no rato/teclado."""
+    import ctypes
+    inicio, erro = _inicio_automacao(forcar)
+    if erro:
+        return erro
+    try:
+        return _escrever_texto(texto, inicio)
+    finally:
+        _fim_automacao()
+
+def _escrever_texto(texto, inicio):
     import ctypes
     u = ctypes.windll.user32
     u.VkKeyScanW.restype = ctypes.c_short
     escritos = 0
     for caractere in texto[:2000]:
+        if _deve_parar(inicio):
+            return {**_erro_pausa(), "escreveu_caracteres": escritos}
         if caractere == "\n":
-            premir_teclas("enter")
+            r = premir_teclas("enter")
+            if not r.get("ok"):
+                return {**r, "escreveu_caracteres": escritos}
             escritos += 1
             continue
         resultado = u.VkKeyScanW(caractere)
@@ -710,7 +960,7 @@ def _falar_sync(texto):
 # mudar ou a janela nao estiver maximizada, o clique pode falhar — nesse
 # caso calibrar "chamada_x"/"chamada_y" no config.json do agente, seccao
 # "pc" (ou chaves soltas no topo). Valores iniciais estimados das capturas
-# do utilizador (app maximizada 2560x1440, botao junto a caixa de mensagem).
+# do Carlos (app maximizada 2560x1440, botao junto a caixa de mensagem).
 _CHAMADA_PADRAO = {"chamada_x": 0.585, "chamada_y": 0.925,
                    "chamada_espera": 2.5,
                    # caixa "Mensagem" do painel Muse (Edge/Chrome, 2026-12-27)
@@ -822,7 +1072,9 @@ def chamada_jarvis():
         return {"ok": False, "erro": via}
     largura, altura = tamanho_ecra()
     x, y = int(largura * fx), int(altura * fy)
-    clicar(x, y)
+    r = clicar(x, y)
+    if not r.get("ok"):
+        return r
     _ultima_chamada = agora
     return {"ok": True, "chamada": "clique enviado", "via": via,
             "clicou": [x, y], "ecra": [largura, altura],
@@ -832,7 +1084,7 @@ def chamada_jarvis():
 
 
 # --- Olhar para o ecra (tipo Osmodive/Skydive, so a pedido) -----------------
-# Captura UMA vez quando o utilizador pede por voz, guarda em
+# Captura UMA vez quando o Carlos pede por voz, guarda em
 # Pictures\JarvisEcra, copia a imagem para a area de transferencia, traz o
 # Muse a frente, clica na caixa de mensagem, cola imagem + pergunta e
 # envia. Nunca captura em continuo. Se a entrega falhar, a imagem fica
@@ -904,7 +1156,11 @@ def olhar_ecra(pergunta="", enviar=True):
     except (TypeError, ValueError):
         fx, fy = 0.887, 0.91
     largura, altura = tamanho_ecra()
-    clicar(int(largura * fx), int(altura * fy))
+    r = clicar(int(largura * fx), int(altura * fy))
+    if not r.get("ok"):
+        return {**r, "ficheiro": caminho, "na_clipboard": True,
+                "erro": "captura pronta a colar (Ctrl+V); parei porque "
+                        "mexeste no rato/teclado"}
     time.sleep(0.25)
     # Espera por mudanca visivel apos colar (miniatura 64x36, como no
     # olhar continuo) em vez de sleep fixo de 1 s: sai assim que a
@@ -914,7 +1170,11 @@ def olhar_ecra(pergunta="", enviar=True):
         antes = _miniatura(captura_ecra(320, 50)[0])
     except Exception:
         antes = None
-    premir_teclas("ctrl+v")
+    r = premir_teclas("ctrl+v")
+    if not r.get("ok"):
+        return {**r, "ficheiro": caminho, "na_clipboard": True,
+                "erro": "captura pronta a colar (Ctrl+V); parei porque "
+                        "mexeste no rato/teclado"}
     if antes:
         limite = time.time() + 1.5
         while time.time() < limite:
@@ -928,11 +1188,19 @@ def olhar_ecra(pergunta="", enviar=True):
     else:
         time.sleep(1.0)
     texto = (pergunta or "").strip() or "O que e isto? Ajuda-me com o que esta no ecra."
-    escrever_texto(" " + texto[:300])
+    r = escrever_texto(" " + texto[:300])
+    if not r.get("ok"):
+        return {**r, "ficheiro": caminho, "enviado": False,
+                "erro": "parei a meio de escrever porque mexeste no "
+                        "rato/teclado; nao enviei"}
     time.sleep(0.25)
     enviado = False
     if enviar:
-        premir_teclas("enter")
+        r = premir_teclas("enter")
+        if not r.get("ok"):
+            return {**r, "ficheiro": caminho, "enviado": False,
+                    "erro": "texto escrito mas nao enviei: mexeste no "
+                            "rato/teclado"}
         enviado = True
     return {"ok": True, "ficheiro": caminho, "enviado": enviado,
             "pergunta": texto,
@@ -942,12 +1210,12 @@ def olhar_ecra(pergunta="", enviar=True):
 
 
 # --- Olhar continuo (opt-in, tipo Skydive mas honesto) ----------------------
-# So ligado por comando explicito do utilizador ("olha continuo"); NUNCA no
+# So ligado por comando explicito do Carlos ("olha continuo"); NUNCA no
 # arranque. Tira uma captura cada N segundos (omissao 8, 3..60), compara
 # com a anterior (diferenca media em miniatura 64x36) e guarda so as
 # ultimas 5 imagens em Pictures\JarvisEcra\continuo + ultima em memoria.
 # Nao e video nem visao em tempo real: o Muse le a ultima captura/mudanca
-# quando o utilizador pergunta. Auto-desliga ao fim de 30 min (configuravel
+# quando o Carlos pergunta. Auto-desliga ao fim de 30 min (configuravel
 # ate 120) para nunca ficar esquecido ligado. Pre-filtro local com modelo
 # de visao (Ollama/RTX) avaliado e descartado por agora: ocuparia VRAM
 # (Whisper ja usa 2-3 GB dos 8) e latencia por captura sem ganho claro
@@ -1065,6 +1333,7 @@ def estado_pc():
             "sistema": platform.platform(), "versao_modulo": VERSAO_PC,
             "voz": dict(_voz_estado), "capacidades": CAPACIDADES,
             "programas": sorted(set(PROGRAMAS)), "pastas": sorted(set(PASTAS)),
+            "pausa_input_fisico": estado_input_fisico(),
             "olhar_continuo": _olhar_estado()}
 
 def desligar_pc(segundos=30, reiniciar=False):
@@ -1082,3 +1351,23 @@ def cancelar_desligar():
                        capture_output=True, text=True,
                        creationflags=SEM_JANELA)
     return {"ok": r.returncode == 0, "detalhe": (r.stdout or r.stderr).strip()}
+
+def monitor_hibernar():
+    """Poe os monitores em standby sem desligar/suspender o PC.
+
+    WM_SYSCOMMAND/SC_MONITORPOWER com lParam=2. Broadcast nao toma o
+    ecra nem mexe em rato/teclado; qualquer input fisico acorda o monitor.
+    """
+    import ctypes
+    HWND_BROADCAST = 0xFFFF
+    WM_SYSCOMMAND = 0x0112
+    SC_MONITORPOWER = 0xF170
+    MONITOR_OFF = 2
+    user32 = ctypes.windll.user32
+    # SendMessageTimeout evita ficar preso num processo que nao responda.
+    resultado = ctypes.c_ulong(0)
+    ok = user32.SendMessageTimeoutW(
+        HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, MONITOR_OFF,
+        0x0002, 3000, ctypes.byref(resultado))  # SMTO_ABORTIFHUNG
+    return {"ok": bool(ok), "monitor": "standby" if ok else "sem_confirmacao",
+            "pc": "ligado", "metodo": "SC_MONITORPOWER"}

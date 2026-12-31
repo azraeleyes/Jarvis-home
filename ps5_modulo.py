@@ -40,6 +40,7 @@ Config (config.json, seccao "ps5", tudo opcional):
 Sem shell, so biblioteca padrao, timeouts curtos, erros graciosos.
 A credencial nunca e devolvida nas respostas nem escrita em logs.
 """
+import datetime
 import json
 import os
 import re
@@ -53,7 +54,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 PORTA_PS4 = 987
 PORTA_PS5 = 9302
 PORTA_PS = PORTA_PS5  # compatibilidade
-VERSAO_PS5 = "1.5-ps5-botoes-jogos"
+VERSAO_PS5 = "1.8-ps5-remote-persistente-frame"
 PROTO_PS4 = "00020020"
 PROTO_PS5 = "00030010"
 PROTO = PROTO_PS5
@@ -268,6 +269,7 @@ def estado():
         _registar_estado(consola.get("estado"))
         return {"ok": True, "encontrada": True,
                 "credencial_configurada": configurada(), **consola,
+                "temporizador": _temporizador_estado(),
                 "jogo_conhecido": bool(consola.get("app_atual")),
                 "nota_jogo": ("a consola anunciou a app atual"
                               if consola.get("app_atual") else
@@ -319,6 +321,7 @@ def ligar():
                             "opcoes de rede no modo de repouso (ver "
                             "LEIAME, seccao PS5)."}
         if consola["estado"] == "ligada":
+            _registar_estado("ligada")
             return {"ok": True, "encontrada": True, "ja_ligada": True,
                     **consola}
         credencial = _credencial()
@@ -345,6 +348,8 @@ def ligar():
             if depois and depois["estado"] == "ligada":
                 break
         acordou = bool(depois and depois["estado"] == "ligada")
+        if acordou:
+            _registar_estado("ligada")
         return {"ok": acordou, "encontrada": True,
                 "wakeup_enviado": True, "acordou": acordou,
                 **(depois or consola),
@@ -732,6 +737,7 @@ def desligar():
                     "erro": "PS5 nao encontrada na rede — nao da para "
                             "desligar o que nao responde."}
         if consola["estado"] == "repouso":
+            _registar_estado("repouso")
             return {"ok": True, "encontrada": True, "ja_repouso": True,
                     **consola}
         ok_rp, detalhe_rp = _rp_ctrl(consola["ip"], 0x50)
@@ -743,6 +749,8 @@ def desligar():
                 if depois and depois["estado"] == "repouso":
                     break
             repouso = bool(depois and depois["estado"] == "repouso")
+            if repouso:
+                _registar_estado("repouso")
             return {"ok": repouso, "encontrada": True,
                     "standby_enviado": True, "repouso": repouso,
                     "metodo": "remoteplay",
@@ -784,6 +792,8 @@ def desligar():
             if depois and depois["estado"] == "repouso":
                 break
         repouso = bool(depois and depois["estado"] == "repouso")
+        if repouso:
+            _registar_estado("repouso")
         return {"ok": repouso, "encontrada": True,
                 "standby_enviado": True, "repouso": repouso,
                 "playactor_exit": codigo, "metodo": "playactor",
@@ -795,31 +805,42 @@ def desligar():
                     "saida_playactor": saida[-500:]})}
 
 
-# --- Botoes, jogos e transicoes (2026-12-28) ---------------------------
-# HONESTIDADE DO PROTOCOLO: no canal ctrl Remote Play so ha pacotes
-# de sessao (standby 0x50, go-home 0x14, login, heartbeat). Botoes do
-# comando (cruz, circulo, setas, opcoes, criar...) NAO sao pacotes
-# ctrl: viajam como "feedback" dentro da sessao de stream Takion
-# (UDP, com login + handshake + video), que toma conta do ecra e do
-# comando de quem estiver a jogar. O mesmo para abrir um jogo: o
-# start-title era second-screen da PS4; a ligacao Remote Play da PS5
-# (playactor) nao tem startTitleId. Por isso:
-#   - botao "ps" (go-home 0x14) esta implementado no ctrl, mas ainda
-#     NAO foi testado na consola real (pode exigir login/sessao);
-#   - os outros botoes e abrir jogo validam e recusam com explicacao,
-#     em vez de fingir que carregaram;
-#   - o registo nome -> title ID fica pronto para quando houver uma
-#     via segura (ex.: sessao de stream completa, com o utilizador a ver).
-BOTOES_CTRL = {"ps": 0x14, "home": 0x14, "inicio": 0x14}
-BOTOES_SEM_CTRL = ("voltar", "confirmar", "cruz", "circulo", "bola",
-                   "quadrado", "triangulo", "cima", "baixo", "esquerda",
-                   "direita", "opcoes", "criar", "touchpad", "l1", "r1",
-                   "l2", "r2")
+# --- Botoes Remote Play em fundo, sem tomar o ecra (2026-12-29) -------
+# Carlos: usar Windows-MCP/PowerShell punha o ecra azul "AI a utilizar"
+# e bloqueava rato/teclado. Os botoes passam a correr DENTRO do Jarvis
+# Casa (processo escondido ja a correr no PC), lancando o wrapper
+# playdirector com pythonw + CREATE_NO_WINDOW: sem janela, sem overlay,
+# sem Windows-MCP visual. A rota e /ps5/botao?nome=RIGHT[,LEFT...]
+# (nomes PT ou EN). Credenciais ficam no PC e nunca sao devolvidas.
+BOTOES_REMOTE = {
+    "ps": "PS", "home": "PS", "inicio": "PS", "botaops": "PS",
+    "cruz": "CROSS", "confirmar": "CROSS", "cross": "CROSS", "x": "CROSS",
+    "circulo": "CIRCLE", "bola": "CIRCLE", "voltar": "CIRCLE",
+    "circle": "CIRCLE", "o": "CIRCLE",
+    "quadrado": "SQUARE", "square": "SQUARE",
+    "triangulo": "TRIANGLE", "triangle": "TRIANGLE",
+    "cima": "UP", "up": "UP", "baixo": "DOWN", "down": "DOWN",
+    "esquerda": "LEFT", "left": "LEFT",
+    "direita": "RIGHT", "right": "RIGHT",
+    "opcoes": "OPTIONS", "options": "OPTIONS",
+    "criar": "SHARE", "partilhar": "SHARE", "share": "SHARE",
+    "touchpad": "TOUCHPAD",
+    "l1": "L1", "l2": "L2", "l3": "L3",
+    "r1": "R1", "r2": "R2", "r3": "R3",
+}
 _RE_TITLE_ID = re.compile(r"^[A-Za-z]{4}\d{5}(_\d{2})?$")
 _FICHEIRO_JOGOS = os.path.join(BASE, "ps5_jogos.json")
 _FICHEIRO_TRANSICOES = os.path.join(BASE, "ps5_transicoes.json")
-_ultimo_estado = {"estado": None, "desde": None}
+_FICHEIRO_ESTADO_LOCAL = os.path.join(BASE, "ps5_estado_local.json")
+_ultimo_estado = {"estado": None, "desde": None, "desde_epoch": None,
+                  "origem": None}
+_estado_local_carregado = False
 _vigia_iniciada = False
+_temporizador_lock = threading.Lock()
+_temporizador = {"ativo": False, "minutos": None, "termina_epoch": None,
+                 "termina_em": None, "ultimo_resultado": None}
+_temporizador_cancelar = None
+_lock_remote = threading.Lock()
 
 
 def _normalizar_nome(nome):
@@ -829,40 +850,190 @@ def _normalizar_nome(nome):
     return re.sub(r"\s+", " ", t).strip()
 
 
+def _dir_remoteplay():
+    """Pasta do wrapper playdirector no PC (config ou Downloads)."""
+    cfg = _config().get("remoteplay_dir")
+    candidatos = []
+    if cfg:
+        candidatos.append(os.path.expandvars(os.path.expanduser(str(cfg))))
+    candidatos.append(os.path.join(os.path.expanduser("~"), "Downloads",
+                                   "jarvis-ps5-remoteplay"))
+    for d in candidatos:
+        if os.path.isfile(os.path.join(d, "ps5_remote.py")):
+            return d
+    return candidatos[-1]
+
+
+def _daemon_pedido(payload, timeout=40):
+    """Pedido JSON ao daemon Remote Play (127.0.0.1:8768).
+
+    None = daemon nao esta a correr (nada foi enviado a PS5).
+    Timeout apos enviar levanta TimeoutError: nao repetir as cegas.
+    """
+    import socket as _socket
+    try:
+        lig = _socket.create_connection(("127.0.0.1", 8768), timeout=2)
+    except OSError:
+        return None
+    with lig:
+        lig.settimeout(timeout)
+        lig.sendall((json.dumps(payload) + chr(10)).encode())
+        dados = b""
+        while not dados.endswith(bytes([10])):
+            parte = lig.recv(262144)
+            if not parte:
+                break
+            dados += parte
+    if not dados.strip():
+        return None
+    return json.loads(dados.decode())
+
+
+def _garantir_daemon(pasta, exe, script):
+    """Daemon pythonw persistente, sem janela/overlay/Windows-MCP."""
+    resp = _daemon_pedido({"acao": "estado"}, timeout=3)
+    if resp and resp.get("daemon"):
+        return True
+    log = open(os.path.join(pasta, "remoteplay.log"), "ab")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if os.name == "nt":
+        flags |= 0x00000008  # DETACHED_PROCESS: sobrevive ao agente
+    subprocess.Popen([exe, script, "servidor"], cwd=pasta,
+                     stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                     creationflags=flags, close_fds=True)
+    fim = time.time() + 10
+    while time.time() < fim:
+        resp = _daemon_pedido({"acao": "estado"}, timeout=3)
+        if resp and resp.get("daemon"):
+            return True
+        time.sleep(0.4)
+    return False
+
+
+def _remote_pasta_exe():
+    pasta = _dir_remoteplay()
+    script = os.path.join(pasta, "ps5_remote.py")
+    cred = os.path.join(pasta, "credenciais.json")
+    pythonw = os.path.join(pasta, ".venv2", "Scripts", "pythonw.exe")
+    python = os.path.join(pasta, ".venv2", "Scripts", "python.exe")
+    exe = pythonw if os.path.isfile(pythonw) else python
+    if not os.path.isfile(script) or not os.path.isfile(exe):
+        return pasta, exe, script, {"ok": False, "suportado": True,
+                "erro": "wrapper Remote Play nao encontrado no PC "
+                        f"({pasta}); nada enviado"}
+    if not os.path.isfile(cred):
+        return pasta, exe, script, {"ok": False, "suportado": True,
+                "erro": "PS5 ainda nao emparelhada (sem credenciais "
+                        "no PC); nada enviado"}
+    return pasta, exe, script, None
+
+
 def botao(nome):
-    """Botao do comando. So 'ps' (go-home) existe no canal ctrl."""
-    nome_norm = _normalizar_nome(nome).replace(" ", "")
-    aliases = {"botao ps": "ps", "psbutton": "ps"}
-    nome_norm = aliases.get(_normalizar_nome(nome), nome_norm)
-    if nome_norm in BOTOES_SEM_CTRL:
-        return {"ok": False, "suportado": False, "botao": nome_norm,
-                "erro": f"o botao '{nome_norm}' nao existe no canal "
-                        "de controlo Remote Play: botoes do comando "
-                        "viajam dentro da sessao de stream (video), "
-                        "que tomaria conta do ecra. So o botao PS "
-                        "(ir para o inicio) da por esta via."}
-    if nome_norm not in BOTOES_CTRL:
-        return {"ok": False, "suportado": False, "botao": nome_norm,
-                "botoes_ctrl": sorted(BOTOES_CTRL),
-                "erro": "botao desconhecido; no canal ctrl so ha: "
-                        + ", ".join(sorted(BOTOES_CTRL))}
-    with _lock:
+    """Botao(oes) PS5 via daemon Remote Play persistente, em fundo.
+
+    Sessao viva 90s apos o ultimo uso: botoes seguintes <1s (antes
+    ~6-7s por botao, processo+sessao novos). Sem Windows-MCP, sem
+    janela, sem ecra azul, sem tomar rato/teclado.
+    """
+    bruto = str(nome or "").replace(";", ",").replace(" ", ",")
+    pedidos = [x for x in bruto.split(",") if x.strip()]
+    botoes, invalidos = [], []
+    for pedido in pedidos:
+        chave = _normalizar_nome(pedido).replace(" ", "")
+        if chave in BOTOES_REMOTE:
+            botoes.append(BOTOES_REMOTE[chave])
+        else:
+            invalidos.append(pedido)
+    if invalidos or not botoes:
+        return {"ok": False, "suportado": False, "invalidos": invalidos,
+                "botoes": sorted(set(BOTOES_REMOTE.values())),
+                "erro": "botao desconhecido; usa ex. ps, direita, "
+                        "esquerda, cima, baixo, cruz, circulo, opcoes"}
+    pasta, exe, script, erro = _remote_pasta_exe()
+    if erro:
+        return {**erro, "botoes": botoes}
+    with _lock_remote:  # um pedido Remote Play de cada vez
+        inicio = time.time()
+        try:
+            if _garantir_daemon(pasta, exe, script):
+                resp = _daemon_pedido({"acao": "botao",
+                                       "botoes": botoes}, timeout=45)
+                if resp is not None:
+                    return {"suportado": True,
+                            "metodo": "remoteplay-persistente-fundo",
+                            "sem_windows_mcp": True, "sem_janela": True,
+                            "duracao_total_segundos":
+                                round(time.time() - inicio, 2), **resp}
+        except (TimeoutError, OSError) as e:
+            return {"ok": False, "botoes": botoes,
+                    "metodo": "remoteplay-persistente-fundo",
+                    "erro": f"daemon nao confirmou ({e}); nao repetir "
+                            "as cegas (pode ter chegado)"}
+        # Fallback: daemon nao arrancou -> sessao unica antiga.
         consola = _escolher(_descobrir_detalhe(sair_cedo=True)[0])
-        if not consola:
-            return {"ok": False, "encontrada": False,
-                    "erro": "PS5 nao encontrada na rede."}
-        if consola["estado"] != "ligada":
-            return {"ok": False, "encontrada": True, **consola,
-                    "erro": "a PS5 nao esta ligada; botao nao enviado."}
-        ok, detalhe = _rp_ctrl(consola["ip"], BOTOES_CTRL[nome_norm])
-        return {"ok": ok, "suportado": True, "botao": nome_norm,
-                "metodo": "remoteplay-ctrl", "detalhe": detalhe,
-                "testado_na_consola": False,
-                "nota": "pacote go-home enviado; efeito ainda nao "
-                        "confirmado na consola real (pode exigir "
-                        "login/sessao de stream)",
-                **consola,
-                **({} if ok else {"erro": detalhe})}
+        if not consola or consola["estado"] != "ligada":
+            return {"ok": False, "botoes": botoes,
+                    "erro": "PS5 nao ligada/encontrada; nada enviado"}
+        try:
+            proc = subprocess.run(
+                [exe, script, "botao"] + botoes, cwd=pasta,
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=55,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "botoes": botoes,
+                    "erro": "Remote Play nao respondeu em 55s; "
+                            "nao repetir as cegas"}
+        saida = (proc.stdout or "").strip()
+        try:
+            resp = json.loads(saida.splitlines()[-1])
+        except (ValueError, IndexError):
+            resp = {"ok": False, "erro": (proc.stderr or saida)[-500:]}
+        return {"suportado": True, "metodo": "remoteplay-fundo-sem-ecra",
+                "sem_windows_mcp": True, "sem_janela": True,
+                "duracao_total_segundos": round(time.time() - inicio, 2),
+                **consola, **resp}
+
+
+def frame():
+    """Frame atual do ecra PS5 (H.264 360p base64) via daemon.
+
+    Quem chama descodifica 1 frame (ffmpeg) para ver que jogo/app
+    esta no ecra. Audio descartado; so rede local.
+    """
+    pasta, exe, script, erro = _remote_pasta_exe()
+    if erro:
+        return erro
+    with _lock_remote:
+        inicio = time.time()
+        if not _garantir_daemon(pasta, exe, script):
+            return {"ok": False,
+                    "erro": "daemon Remote Play nao arrancou no PC"}
+        try:
+            resp = _daemon_pedido({"acao": "frame"}, timeout=45)
+        except (TimeoutError, OSError) as e:
+            return {"ok": False, "erro": f"frame nao confirmado ({e})"}
+        if resp is None:
+            return {"ok": False, "erro": "daemon sem resposta ao frame"}
+        return {"metodo": "remoteplay-persistente-fundo",
+                "sem_windows_mcp": True, "sem_janela": True,
+                "duracao_total_segundos": round(time.time() - inicio, 2),
+                **resp}
+
+
+def remote_estado():
+    """Estado do daemon/sessao Remote Play (nao abre sessao)."""
+    resp = _daemon_pedido({"acao": "estado"}, timeout=3)
+    if resp is None:
+        return {"ok": True, "daemon": False, "sessao_ligada": False,
+                "nota": "daemon arranca no primeiro botao/frame"}
+    return resp
+
+
+def remote_fechar():
+    """Fecha ja a sessao Remote Play (daemon fica, sessao cai)."""
+    resp = _daemon_pedido({"acao": "fechar_sessao"}, timeout=15)
+    return resp or {"ok": True, "daemon": False, "sessao_ligada": False}
 
 
 def _ler_jogos():
@@ -884,7 +1055,7 @@ def _gravar_jogos(jogos):
 
 
 def jogos():
-    """Registo local nome -> title ID (vazio ate o utilizador registar)."""
+    """Registo local nome -> title ID (vazio ate o Carlos registar)."""
     registo = _ler_jogos()
     return {"ok": True, "jogos": registo, "total": len(registo),
             "ficheiro": os.path.basename(_FICHEIRO_JOGOS),
@@ -955,32 +1126,74 @@ def abrir(nome):
             "erro": "a PS5 nao aceita abrir jogo por title ID via "
                     "Remote Play (o start-title era da PS4). Abrir "
                     "exigiria sessao de stream e navegar menus as "
-                    "cegas; nao faco isso sem o utilizador a ver o ecra."}
+                    "cegas; nao faco isso sem o Carlos a ver o ecra."}
 
 
-def _registar_estado(novo):
-    """Regista transicao ligada<->repouso (sem notificar ninguem)."""
-    if not novo or novo == _ultimo_estado["estado"]:
+def _carregar_estado_local():
+    global _estado_local_carregado
+    if _estado_local_carregado:
         return
-    anterior = _ultimo_estado["estado"]
-    agora = time.strftime("%Y-%m-%dT%H:%M:%S")
-    _ultimo_estado.update(estado=novo, desde=agora)
-    if anterior is None:
-        return  # primeira leitura nao e transicao
+    _estado_local_carregado = True
     try:
-        try:
-            with open(_FICHEIRO_TRANSICOES, encoding="utf-8") as f:
-                historico = json.load(f)
-            if not isinstance(historico, list):
-                historico = []
-        except (OSError, ValueError):
-            historico = []
-        historico.append({"de": anterior, "para": novo, "quando": agora})
-        with open(_FICHEIRO_TRANSICOES, "w", encoding="utf-8") as f:
-            json.dump(historico[-100:], f, ensure_ascii=False, indent=2)
+        with open(_FICHEIRO_ESTADO_LOCAL, encoding="utf-8") as f:
+            dados = json.load(f)
+        if isinstance(dados, dict) and dados.get("estado"):
+            _ultimo_estado.update(
+                estado=dados.get("estado"), desde=dados.get("desde"),
+                desde_epoch=dados.get("desde_epoch"),
+                origem=dados.get("origem") or "ficheiro")
+    except (OSError, ValueError):
+        pass
+
+
+def _gravar_estado_local():
+    try:
+        with open(_FICHEIRO_ESTADO_LOCAL, "w", encoding="utf-8") as f:
+            json.dump(_ultimo_estado, f, ensure_ascii=False, indent=2)
     except OSError:
         pass
 
+
+def _ler_transicoes():
+    try:
+        with open(_FICHEIRO_TRANSICOES, encoding="utf-8") as f:
+            historico = json.load(f)
+        return historico if isinstance(historico, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _registar_estado(novo):
+    """Regista estado/transicao ligada<->repouso, sem notificar.
+
+    A primeira leitura fica marcada como tal: serve de minimo para
+    "ha quanto tempo esta ligada", nao prova quando ligou. Com
+    vigia_estado=true as transicoes passam a ser observadas a cada
+    minuto e o resumo fica muito mais fiavel.
+    """
+    if not novo:
+        return
+    _carregar_estado_local()
+    if novo == _ultimo_estado["estado"]:
+        return
+    anterior = _ultimo_estado["estado"]
+    agora_epoch = time.time()
+    agora = time.strftime("%Y-%m-%dT%H:%M:%S",
+                          time.localtime(agora_epoch))
+    origem = "primeira_leitura" if anterior is None else "transicao"
+    _ultimo_estado.update(estado=novo, desde=agora,
+                          desde_epoch=agora_epoch, origem=origem)
+    _gravar_estado_local()
+    if anterior is None:
+        return
+    try:
+        historico = _ler_transicoes()
+        historico.append({"de": anterior, "para": novo, "quando": agora,
+                          "quando_epoch": agora_epoch})
+        with open(_FICHEIRO_TRANSICOES, "w", encoding="utf-8") as f:
+            json.dump(historico[-500:], f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
 
 def _vigia_estado():
     """Polling de descoberta; SO corre se ps5.vigia_estado=true."""
@@ -999,28 +1212,200 @@ def transicoes():
 
     Para ativar a vigia (registo continuo, ainda sem notificacoes):
     config.json -> "ps5": {"vigia_estado": true} e reiniciar o
-    agente. Avisar o utilizador a cada ligacao e decisao dele; por
+    agente. Avisar o Carlos a cada ligacao e decisao dele; por
     omissao nao se notifica nada.
     """
     global _vigia_iniciada
+    _carregar_estado_local()
     ativa = bool(_config().get("vigia_estado"))
     if ativa and not _vigia_iniciada:
         _vigia_iniciada = True
         threading.Thread(target=_vigia_estado, daemon=True,
                          name="ps5-vigia").start()
-    try:
-        with open(_FICHEIRO_TRANSICOES, encoding="utf-8") as f:
-            historico = json.load(f)
-        if not isinstance(historico, list):
-            historico = []
-    except (OSError, ValueError):
-        historico = []
+    historico = _ler_transicoes()
     return {"ok": True, "vigia_ativa": ativa,
             "notificacoes": False,
             "ultimo_estado_conhecido": _ultimo_estado["estado"],
             "desde": _ultimo_estado["desde"],
+            "desde_epoch": _ultimo_estado["desde_epoch"],
+            "origem_desde": _ultimo_estado["origem"],
+            "temporizador": _temporizador_estado(),
             "transicoes": historico[-20:],
             "como_ativar": "config.json, seccao ps5: "
                            "\"vigia_estado\": true, reiniciar o "
                            "agente. Regista transicoes; notificacoes "
-                           "continuam desligadas ate o utilizador pedir."}
+                           "continuam desligadas ate o Carlos pedir."}
+
+
+# --- Temporizador de repouso + resumo de uso (2026-12-28) -------------
+# Ideia segura roubada ao ecossistema ps5-mqtt/Home Assistant, sem
+# instalar terceiros nem stream: agendar repouso e contar tempo
+# ligada a partir das transicoes locais. Sem notificacoes.
+def _temporizador_estado():
+    with _temporizador_lock:
+        dados = dict(_temporizador)
+    if dados.get("ativo") and dados.get("termina_epoch"):
+        dados["restam_segundos"] = max(
+            0, int(round(dados["termina_epoch"] - time.time())))
+    else:
+        dados["restam_segundos"] = None
+    return dados
+
+
+def _temporizador_executar(cancelar, segundos):
+    if cancelar.wait(segundos):
+        return
+    resultado = desligar()
+    with _temporizador_lock:
+        # So fechar se este ainda for o temporizador corrente.
+        if _temporizador_cancelar is cancelar:
+            _temporizador.update(
+                ativo=False, minutos=None, termina_epoch=None,
+                termina_em=None,
+                ultimo_resultado={
+                    "ok": bool(resultado.get("ok")),
+                    "repouso": bool(resultado.get("repouso")
+                                    or resultado.get("ja_repouso")),
+                    "erro": resultado.get("erro"),
+                    "quando": time.strftime("%Y-%m-%dT%H:%M:%S")})
+
+
+def temporizador(minutos=None, acao=None):
+    """Agenda/cancela repouso daqui a N minutos (1..720).
+
+    Sem minutos e sem acao devolve o estado. acao='cancelar' cancela.
+    Um novo temporizador substitui o anterior. Nao avisa ninguem ao
+    terminar; o resultado fica em ultimo_resultado.
+    """
+    global _temporizador_cancelar
+    acao_norm = _normalizar_nome(acao)
+    if acao_norm in ("cancelar", "cancela", "parar", "para"):
+        with _temporizador_lock:
+            estava = bool(_temporizador.get("ativo"))
+            if _temporizador_cancelar is not None:
+                _temporizador_cancelar.set()
+            _temporizador_cancelar = None
+            _temporizador.update(ativo=False, minutos=None,
+                                 termina_epoch=None, termina_em=None)
+        return {"ok": True, "cancelado": estava,
+                "temporizador": _temporizador_estado()}
+    if minutos is None or str(minutos).strip() == "":
+        return {"ok": True, "temporizador": _temporizador_estado()}
+    try:
+        minutos_int = int(float(str(minutos).replace(",", ".")))
+    except (TypeError, ValueError):
+        return {"ok": False, "erro": "minutos invalidos (1 a 720)."}
+    if not 1 <= minutos_int <= 720:
+        return {"ok": False, "erro": "minutos fora do intervalo 1 a 720."}
+    cancelar = threading.Event()
+    termina_epoch = time.time() + minutos_int * 60
+    with _temporizador_lock:
+        if _temporizador_cancelar is not None:
+            _temporizador_cancelar.set()
+        _temporizador_cancelar = cancelar
+        _temporizador.update(
+            ativo=True, minutos=minutos_int,
+            termina_epoch=termina_epoch,
+            termina_em=time.strftime("%Y-%m-%dT%H:%M:%S",
+                                     time.localtime(termina_epoch)))
+    threading.Thread(target=_temporizador_executar,
+                     args=(cancelar, minutos_int * 60), daemon=True,
+                     name="ps5-temporizador").start()
+    return {"ok": True, "agendado": True,
+            "temporizador": _temporizador_estado(),
+            "nota": "ao terminar mete a PS5 em repouso; "
+                    "sem notificacao. Cancela com acao=cancelar "
+                    "ou por voz 'cancela o temporizador da Playstation'."}
+
+
+def _epoch_transicao(item):
+    valor = item.get("quando_epoch")
+    if isinstance(valor, (int, float)):
+        return float(valor)
+    try:
+        return time.mktime(time.strptime(item.get("quando") or "",
+                                         "%Y-%m-%dT%H:%M:%S"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _tempo_ligada_desde(inicio_epoch, agora_epoch):
+    """Segundos ligada desde inicio, pelas transicoes registadas.
+
+    Intervalos sem transicao observada nao sao inventados: se a
+    primeira leitura ja a apanhou ligada, conta desse instante como
+    minimo. Por isso o resumo traz origem/confianca.
+    """
+    historico = []
+    for item in _ler_transicoes():
+        quando = _epoch_transicao(item)
+        if quando is not None:
+            historico.append((quando, item.get("de"), item.get("para")))
+    historico.sort()
+    intervalos = []
+    aberto = None
+    # Estado antes da primeira transicao conhecida.
+    if historico and historico[0][1] == "ligada":
+        aberto = historico[0][0]
+    for quando, de, para in historico:
+        if para == "ligada" and aberto is None:
+            aberto = quando
+        elif de == "ligada" and para != "ligada" and aberto is not None:
+            intervalos.append((aberto, quando))
+            aberto = None
+    _carregar_estado_local()
+    if _ultimo_estado.get("estado") == "ligada":
+        if aberto is None:
+            desde = _ultimo_estado.get("desde_epoch")
+            aberto = float(desde) if isinstance(desde, (int, float)) \
+                else agora_epoch
+        intervalos.append((aberto, agora_epoch))
+    total = 0.0
+    for ini, fim in intervalos:
+        ini = max(ini, inicio_epoch)
+        fim = min(fim, agora_epoch)
+        if fim > ini:
+            total += fim - ini
+    return int(round(total))
+
+
+def resumo():
+    """Estado atual + tempo ligada (sessao/hoje/semana) + temporizador.
+
+    Tempo de consola ligada, nao tempo de jogo: a PS5 nao anuncia o
+    jogo por rede local. Sem vigia ativa, os tempos sao minimos
+    observados nas leituras/comandos, nao contabilidade exata.
+    """
+    atual = estado()
+    agora = datetime.datetime.now()
+    agora_epoch = agora.timestamp()
+    meia_noite = agora.replace(hour=0, minute=0, second=0,
+                               microsecond=0)
+    segunda = meia_noite - datetime.timedelta(days=agora.weekday())
+    _carregar_estado_local()
+    ligada = atual.get("estado") == "ligada"
+    desde_epoch = _ultimo_estado.get("desde_epoch")
+    sessao = None
+    if ligada and isinstance(desde_epoch, (int, float)):
+        sessao = max(0, int(round(agora_epoch - float(desde_epoch))))
+    vigia = bool(_config().get("vigia_estado"))
+    return {**atual,
+            "resumo": {
+                "ligada_desde": (_ultimo_estado.get("desde")
+                                 if ligada else None),
+                "origem_ligada_desde": (_ultimo_estado.get("origem")
+                                        if ligada else None),
+                "sessao_segundos": sessao,
+                "hoje_segundos": _tempo_ligada_desde(
+                    meia_noite.timestamp(), agora_epoch),
+                "semana_segundos": _tempo_ligada_desde(
+                    segunda.timestamp(), agora_epoch),
+                "vigia_ativa": vigia,
+                "notificacoes": False,
+                "confianca": ("alta (vigia a cada minuto)" if vigia
+                              else "minimo observado; ativar "
+                                   "ps5.vigia_estado para contagem "
+                                   "continua sem notificacoes"),
+                "nota": "tempo de consola ligada, nao de jogo; "
+                        "a PS5 nao anuncia o jogo por rede local"},
+            "temporizador": _temporizador_estado()}

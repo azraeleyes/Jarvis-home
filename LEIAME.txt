@@ -58,6 +58,15 @@ ENDPOINTS (todos com ?token=... ou header X-Token)
 /pc/desligar /pc/reiniciar (aviso 30s) /pc/cancelar_desligar
 /pc/ecra /pc/stream /pc/camara /pc/clicar /pc/mover /pc/rolar
 /pc/tecla?teclas=ctrl+c /pc/escrever?texto= /pc/falar?texto=
+/pc/input_fisico?acao=estado|limpar
+                            pausa por input fisico (DeskDive adaptado
+                            2026-12-29): mexer no rato/teclado durante
+                            automacao (ou 3s apos um passo) aborta a
+                            sequencia e pausa 5s; passos seguintes dao
+                            erro pausa_input_fisico. forcar=1 nas rotas
+                            clicar/mover/rolar/tecla/escrever passa por
+                            cima so a pedido explicito. Hooks so
+                            observam, nunca bloqueiam o utilizador.
 /pc/chamada_jarvis          abre/maximiza a app Muse e clica no
                             botao de chamada de voz por coordenadas
                             relativas (FRAGIL: calibrar "chamada_x"/
@@ -65,7 +74,7 @@ ENDPOINTS (todos com ?token=... ou header X-Token)
                             inicial 0.585/0.925, app maximizada).
                             Repeticoes <60s ignoradas (nao desligar
                             chamada em curso com 2o clique).
-/tv/estado?tv=sala|quarto /tv/descobrir /tv/ligar /tv/desligar
+/tv/estado?tv=sala|luana /tv/descobrir /tv/ligar /tv/desligar
 /tv/tecla/KEY_MUTE?tv=sala
 /tv/volume?tv=sala&nivel=5   volume absoluto 0-50 numa so ligacao
                             a TV (30x descer + Nx subir, ~100ms/tecla;

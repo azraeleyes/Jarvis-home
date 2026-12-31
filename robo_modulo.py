@@ -70,10 +70,20 @@ PROP = {  # nome: (siid, piid)
     "succao": (4, 4), "agua": (4, 5), "modo_limpeza": (4, 23),
     "humidade_mopa": (28, 1),  # wetness level (modelos com base de lavagem)
 }
+# Consumiveis (MIoT): servicos 9/10/11 nos modelos recentes
+# (escova principal/lateral/filtro: piid tempo-restante + vida %),
+# 26/27/28 nos antigos. Sondamos ambos e validamos intervalos;
+# so leitura, nunca reset sem o Carlos pedir.
+CONSUMIVEIS = {  # nome: [(siid, piid_vida, piid_horas), ...]
+    "escova_principal": [(9, 2, 1), (26, 2, 1)],
+    "escova_lateral": [(10, 2, 1), (28, 2, 1)],
+    "filtro": [(11, 1, 2), (27, 1, 2)],
+}
 # Propriedades do mapa (siid 6): 1 MAP_DATA, 3 OBJECT_NAME/PATH,
 # 8 pointer JSON / lista de mapas guardados, 13 OLD_MAP_DATA
 PROP_MAPA = (1, 3, 8, 13)
 SUCCAO = {"silencioso": 0, "normal": 1, "forte": 2, "turbo": 3,
+          "maximo": 3, "maxima": 3, "max": 3,
           "quiet": 0, "standard": 1, "strong": 2}
 HUMIDADE = {"baixa": 1, "media": 2, "alta": 3, "low": 1, "medium": 2, "high": 3}
 # IVs AES do mapa por familia de modelo (tabela DEVICE_INFO do Tasshack).
@@ -1107,6 +1117,39 @@ class Robo:
             for i, item in enumerate(res):
                 if isinstance(item, dict) and "value" in item and i < len(chaves):
                     out[chaves[i]] = item["value"]
+        return out
+
+    def consumiveis(self):
+        """Vida util dos consumiveis (so leitura). {} se nao expuser."""
+        pedidos, chaves = [], []
+        for nome, candidatos in CONSUMIVEIS.items():
+            for siid, p_vida, p_horas in candidatos:
+                for piid, campo in ((p_vida, "vida_pct"), (p_horas, "horas")):
+                    pedidos.append({"did": str(self.proto.cloud.device_id),
+                                    "siid": siid, "piid": piid})
+                    chaves.append((nome, siid, campo))
+        res = self.proto.get_properties(pedidos)
+        out = {}
+        if isinstance(res, list):
+            for (nome, siid, campo), item in zip(chaves, res):
+                if not isinstance(item, dict) or "value" not in item:
+                    continue
+                if item.get("code") not in (0, None):
+                    continue
+                v = item["value"]
+                if not isinstance(v, (int, float)):
+                    continue
+                if campo == "vida_pct" and not (0 <= v <= 100):
+                    continue
+                if campo == "horas" and not (0 <= v <= 1000):
+                    continue
+                atual = out.setdefault(nome, {})
+                # prefere o servico recente (siid menor) se ambos responderem
+                if campo not in atual or siid < atual.get("_siid", 99):
+                    atual[campo] = v
+                    atual["_siid"] = siid
+        for dados in out.values():
+            dados.pop("_siid", None)
         return out
 
     def acao(self, nome, parametros=None):

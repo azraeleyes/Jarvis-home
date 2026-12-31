@@ -75,3 +75,11 @@ Todos exigem `?token=...` ou header `X-Token`. Respostas JSON.
 - Voz local: [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx).
 
 Projeto pessoal, partilhado como está. Issues e forks bem-vindos.
+
+## Novidades (dez 2026)
+
+- **TV Samsung**: volume real por UPnP com leitura, IP Control (canal digital direto, fonte, mudo, detalhe), WebSocket persistente para teclas/apps/texto.
+- **PS5**: botões Remote Play em fundo (sem janela/overlay, daemon local com sessão reutilizada), captura de frame do stream, wake/repouso e timer.
+- **PC**: monitor em standby sem desligar o PC (`/pc/monitor`).
+- **IA local** (`ia_modulo.py`): rotas `/ia/*` para Ollama só em localhost (estado, modelos, perguntar, descarregar), lista de modelos permitidos.
+- **Robô**: sucção máxima, limpeza por divisão pelo nome, estado atual.
